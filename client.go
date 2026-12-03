@@ -778,10 +778,21 @@ func (c *Client) closeStale() {
 }
 
 func (c *Client) writeEncodedPushData(data []byte, ch string, key string, frameType protocol.FrameType, batchConfig ChannelBatchConfig) error {
+	return c.writeEncodedPushDataWithFull(data, nil, ch, key, frameType, batchConfig)
+}
+
+// writeEncodedPushDataWithFull is writeEncodedPushData which also carries the
+// full-data encoding of the message. It is set only when data is a delta and
+// the channel may merge this message with earlier ones the client never sees
+// (ChannelBatchConfig.FlushLatestPublication): the channel writer then flushes
+// the full encoding for the surviving message, re-basing the client's delta
+// chain on it.
+func (c *Client) writeEncodedPushDataWithFull(data, fullData []byte, ch string, key string, frameType protocol.FrameType, batchConfig ChannelBatchConfig) error {
 	item := queue.Item{
 		Data:      data,
 		Key:       key,
 		FrameType: frameType,
+		FullData:  fullData,
 	}
 	if c.node.config.Metrics.GetChannelNamespaceLabel != nil {
 		item.Channel = ch
@@ -4459,7 +4470,9 @@ func (c *Client) startWriter(batchDelay time.Duration, maxMessagesInFrame int, q
 				c.node.metrics.incTransportMessagesSent(c.transport.Name(), item.FrameType, item.Channel, len(item.Data), c)
 
 				if c.node.clientEvents.transportWriteHandler != nil {
-					pass := c.node.clientEvents.transportWriteHandler(c, TransportWriteEvent(item))
+					pass := c.node.clientEvents.transportWriteHandler(c, TransportWriteEvent{
+						Data: item.Data, Channel: item.Channel, Key: item.Key, FrameType: item.FrameType,
+					})
 					if !pass {
 						return nil
 					}
@@ -4497,7 +4510,9 @@ func (c *Client) startWriter(batchDelay time.Duration, maxMessagesInFrame int, q
 
 				for i := 0; i < len(items); i++ {
 					if c.node.clientEvents.transportWriteHandler != nil {
-						pass := c.node.clientEvents.transportWriteHandler(c, TransportWriteEvent(items[i]))
+						pass := c.node.clientEvents.transportWriteHandler(c, TransportWriteEvent{
+							Data: items[i].Data, Channel: items[i].Channel, Key: items[i].Key, FrameType: items[i].FrameType,
+						})
 						if !pass {
 							continue
 						}
@@ -5849,7 +5864,7 @@ func (c *Client) writePublicationUpdatePosition(
 	batchConfig ChannelBatchConfig, nowUnix int64,
 ) error {
 	c.mu.Lock()
-	data, ok := c.publicationDataUpdatePositionLocked(ch, pub, prep, sp, maxLagExceeded, nowUnix)
+	data, fullData, ok := c.publicationDataUpdatePositionLocked(ch, pub, prep, sp, maxLagExceeded, batchConfig, nowUnix)
 	c.mu.Unlock()
 	if !ok {
 		return nil
@@ -5857,49 +5872,61 @@ func (c *Client) writePublicationUpdatePosition(
 	if c.node.logEnabled(LogLevelTrace) {
 		c.traceOutPush(&protocol.Push{Channel: ch, Pub: pub})
 	}
-	return c.writeEncodedPushData(data, ch, pub.Key, protocol.FrameTypePushPublication, batchConfig)
+	return c.writeEncodedPushDataWithFull(data, fullData, ch, pub.Key, protocol.FrameTypePushPublication, batchConfig)
 }
 
 // publicationDataUpdatePositionLocked checks a publication against the
 // subscription to ch and advances its position (a publication without offset,
 // queued while the client subscribed, has none to advance). It returns the data to write
-// to the client, ok is false if nothing must be written. c.mu must be held.
+// to the client, ok is false if nothing must be written. When the returned data is a
+// delta and the channel merges publications (FlushLatestPublication), it also returns
+// the full-data encoding for the merge survivor, see writeEncodedPushDataWithFull.
+// c.mu must be held.
 //
 // nowUnix is the time the position counts as checked at, read once per broadcast
 // rather than per subscriber. Zero means read it here.
 func (c *Client) publicationDataUpdatePositionLocked(
 	ch string, pub *protocol.Publication, prep preparedData, sp StreamPosition, maxLagExceeded bool,
-	nowUnix int64,
-) ([]byte, bool) {
+	batchConfig ChannelBatchConfig, nowUnix int64,
+) ([]byte, []byte, bool) {
 	channelContext, ok := c.channels[ch]
 	if !ok || !channelHasFlag(channelContext.flags, flagSubscribed) {
-		return nil, false
+		return nil, nil, false
+	}
+	// fullDataOnMerge is the full-data encoding to queue alongside a delta when
+	// the channel may merge this publication with earlier ones the client never
+	// sees: the merge survivor must reach the client in full (see queue.Item.FullData).
+	fullDataOnMerge := func() []byte {
+		if batchConfig.FlushLatestPublication {
+			return prep.fullData
+		}
+		return nil
 	}
 	deltaAllowed := channelHasFlag(channelContext.flags, flagDeltaAllowed)
 	if pub.Offset == 0 || !channelHasFlag(channelContext.flags, flagPositioning) {
 		// Publication without offset (queued while the client subscribed), or
 		// with offset, but client does not use positioning.
 		if hasFlag(c.transport.DisabledPushFlags(), PushFlagPublication) {
-			return nil, false
+			return nil, nil, false
 		}
 		if pub.Offset == math.MaxUint64 {
 			// This is a special pub to trigger insufficient state. Noop in non-positioning case.
-			return nil, false
+			return nil, nil, false
 		}
 
 		// For non-positioning case, if publication should be filtered, skip it
 		if prep.wasFiltered && !prep.deltaSub {
-			return nil, false
+			return nil, nil, false
 		}
 
 		if prep.deltaSub {
 			if deltaAllowed {
-				return prep.localDeltaData, true
+				return prep.localDeltaData, fullDataOnMerge(), true
 			}
 			channelContext.flags |= flagDeltaAllowed
 			c.channels[ch] = channelContext
 		}
-		return prep.fullData, true
+		return prep.fullData, nil, true
 	}
 	serverSide := channelHasFlag(channelContext.flags, flagServerSide)
 	currentPositionOffset := channelContext.streamPosition.Offset
@@ -5918,7 +5945,7 @@ func (c *Client) publicationDataUpdatePositionLocked(
 		// Tell client about insufficient state, can reconnect/resubscribe to recover the state.
 		subGen := channelContext.subGen
 		go func() { c.handleInsufficientState(ch, subGen, serverSide) }()
-		return nil, false
+		return nil, nil, false
 	}
 	if pubEpoch != channelContext.streamPosition.Epoch {
 		if channelContext.streamPosition.Epoch == "" {
@@ -5937,7 +5964,7 @@ func (c *Client) publicationDataUpdatePositionLocked(
 			}
 			subGen := channelContext.subGen
 			go func() { c.handleInsufficientState(ch, subGen, serverSide) }()
-			return nil, false
+			return nil, nil, false
 		}
 	}
 	if pubOffset > nextExpectedOffset {
@@ -5952,11 +5979,11 @@ func (c *Client) publicationDataUpdatePositionLocked(
 		// Tell client about insufficient state, can reconnect/resubscribe to recover the state.
 		subGen := channelContext.subGen
 		go func() { c.handleInsufficientState(ch, subGen, serverSide) }()
-		return nil, false
+		return nil, nil, false
 	} else if pubOffset < nextExpectedOffset {
 		// Epoch is correct, but due to the lag in PUB/SUB processing we received non-actual update
 		// here. Safe to just skip for the subscriber.
-		return nil, false
+		return nil, nil, false
 	}
 	if nowUnix == 0 {
 		nowUnix = time.Now().Unix()
@@ -5965,23 +5992,23 @@ func (c *Client) publicationDataUpdatePositionLocked(
 	channelContext.streamPosition.Offset = pub.Offset
 	if hasFlag(c.transport.DisabledPushFlags(), PushFlagPublication) {
 		c.channels[ch] = channelContext
-		return nil, false
+		return nil, nil, false
 	}
 
 	// If publication should be filtered, skip sending it but keep the offset updated
 	if prep.wasFiltered && !prep.deltaSub {
 		c.channels[ch] = channelContext
-		return nil, false
+		return nil, nil, false
 	}
 	if prep.deltaSub {
 		if deltaAllowed {
 			c.channels[ch] = channelContext
-			return prep.brokerDeltaData, true
+			return prep.brokerDeltaData, fullDataOnMerge(), true
 		}
 		channelContext.flags |= flagDeltaAllowed
 	}
 	c.channels[ch] = channelContext
-	return prep.fullData, true
+	return prep.fullData, nil, true
 }
 
 func (c *Client) writePublicationNoDelta(ch string, pub *protocol.Publication, data []byte, sp StreamPosition, batchConfig ChannelBatchConfig) error {
@@ -6048,7 +6075,13 @@ func (c *Client) writeOffsetlessPublication(ch string, pub *protocol.Publication
 			if c.node.logEnabled(LogLevelTrace) {
 				c.traceOutPush(&protocol.Push{Channel: ch, Pub: pub})
 			}
-			return c.writeEncodedPushData(prep.localDeltaData, ch, pub.Key, protocol.FrameTypePushPublication, batchConfig)
+			var fullData []byte
+			if batchConfig.FlushLatestPublication {
+				// The publication may be merged with earlier ones the client never
+				// sees: the survivor must go in full, see writeEncodedPushDataWithFull.
+				fullData = prep.fullData
+			}
+			return c.writeEncodedPushDataWithFull(prep.localDeltaData, fullData, ch, pub.Key, protocol.FrameTypePushPublication, batchConfig)
 		}
 		// Set flagDeltaAllowed so subsequent pubs use delta.
 		c.mu.Lock()
@@ -6087,9 +6120,9 @@ type pendingPublication struct {
 // Broadcasts get the same order from the hub shard lock.
 func (c *Client) writePendingPublication(q pendingPublication) {
 	c.mu.Lock()
-	data, ok := c.publicationDataUpdatePositionLocked(q.channel, q.pub, q.prep, q.sp, q.maxLagExceeded, q.nowUnix)
+	data, fullData, ok := c.publicationDataUpdatePositionLocked(q.channel, q.pub, q.prep, q.sp, q.maxLagExceeded, q.batchConfig, q.nowUnix)
 	if ok {
-		_ = c.writeEncodedPushData(data, q.channel, q.pub.Key, protocol.FrameTypePushPublication, q.batchConfig)
+		_ = c.writeEncodedPushDataWithFull(data, fullData, q.channel, q.pub.Key, protocol.FrameTypePushPublication, q.batchConfig)
 	}
 	c.mu.Unlock()
 	if ok && c.node.logEnabled(LogLevelTrace) {

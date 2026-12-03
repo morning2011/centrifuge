@@ -127,9 +127,20 @@ type ChannelBatchConfig struct {
 	// MaxDelay is the maximum time to wait before flushing.
 	MaxDelay time.Duration
 	// FlushLatestPublication if true, then Centrifuge flushes only the latest publication
-	// in the batch upon reaching the MaxSize or MaxDelay. Skipping on this level does
-	// not work with delta compression.
+	// in the batch upon reaching the MaxSize or MaxDelay. Publications merged away in
+	// favor of a later one are dropped: a delta subscriber then gets the surviving
+	// publication in full (see queue.Item.FullData), so its delta chain is re-based
+	// on it and following deltas apply.
 	FlushLatestPublication bool
+}
+
+// latestEntry is a publication queued in FlushLatestPublication mode.
+type latestEntry struct {
+	item queue.Item
+	// merged is true when this entry replaced an earlier publication of its key
+	// which will never be sent. If the item's Data is a delta against such a
+	// dropped publication, the entry must be flushed with item.FullData instead.
+	merged bool
 }
 
 // channelWriter buffers queue.Item objects of one channel for one connection
@@ -146,7 +157,7 @@ type channelWriter struct {
 	// latestPubs tracks the latest publication per key for FlushLatestPublication mode.
 	// Items are ordered by last-update time so that offsets are emitted in ascending order.
 	// For non-map publications (Key=""), all collapse into a single entry under "".
-	latestPubs []queue.Item
+	latestPubs []latestEntry
 }
 
 // newChannelWriter creates a new channelWriter with the given flush callback.
@@ -190,15 +201,19 @@ func (w *channelWriter) Add(item queue.Item, config ChannelBatchConfig) {
 	w.latestOnly = config.FlushLatestPublication
 
 	if config.FlushLatestPublication && item.FrameType == protocol.FrameTypePushPublication {
+		merged := false
 		// Remove existing entry with the same key (if any) to maintain offset order.
 		for i, existing := range w.latestPubs {
-			if existing.Key == item.Key {
+			if existing.item.Key == item.Key {
 				w.latestPubs = append(w.latestPubs[:i], w.latestPubs[i+1:]...)
+				// The dropped entry will never be sent: if this item is a delta
+				// against it, the entry must be flushed in full (see flushLocked).
+				merged = true
 				break
 			}
 		}
 		// Append to the end — latest update has the highest offset.
-		w.latestPubs = append(w.latestPubs, item)
+		w.latestPubs = append(w.latestPubs, latestEntry{item: item, merged: merged})
 	} else {
 		w.buffer = append(w.buffer, item)
 	}
@@ -232,7 +247,18 @@ func (w *channelWriter) flushLocked() {
 		// Emit non-publication items first, then per-key latest publications
 		// in last-updated order (ascending offsets).
 		batch = append(batch, w.buffer...)
-		batch = append(batch, w.latestPubs...)
+		for _, e := range w.latestPubs {
+			item := e.item
+			if e.merged && item.FullData != nil {
+				// This publication replaced one the client will never see, so a
+				// delta against the dropped one would not apply: send it in full.
+				// The client's delta chain is re-based on this publication, which
+				// is also the base of the next broadcast's delta, so following
+				// deltas keep applying.
+				item.Data = item.FullData
+			}
+			batch = append(batch, item)
+		}
 	} else {
 		batch = w.buffer
 	}

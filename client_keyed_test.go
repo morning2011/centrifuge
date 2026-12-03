@@ -2,6 +2,8 @@ package centrifuge
 
 import (
 	"context"
+	"encoding/json"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -356,6 +358,131 @@ func TestKeyedWritePublication_StateNotAdvancedWhenWriteSkipped(t *testing.T) {
 		"version must not advance when the publication was not actually delivered")
 	require.False(t, finalState.deltaReady,
 		"deltaReady must remain false when the first full publication was not delivered")
+}
+
+// readNextKeyedPub waits for a pushed publication with the given version on
+// the sink, decoding frames per the client protocol.
+func readNextKeyedPub(t *testing.T, sink chan []byte, protoType ProtocolType, version uint64) *protocol.Publication {
+	t.Helper()
+	timeout := time.After(3 * time.Second)
+	for {
+		select {
+		case data := <-sink:
+			if protoType == ProtocolTypeJSON {
+				decoder := protocol.NewJSONReplyDecoder(data)
+				for {
+					reply, err := decoder.Decode()
+					if err != nil {
+						break
+					}
+					if reply.Push != nil && reply.Push.Pub != nil && reply.Push.Pub.Version == version {
+						return reply.Push.Pub
+					}
+				}
+				continue
+			}
+			reply := &protocol.Reply{}
+			if err := reply.UnmarshalCF(data); err != nil {
+				continue
+			}
+			if reply.Push != nil && reply.Push.Pub != nil && reply.Push.Pub.Version == version {
+				return reply.Push.Pub
+			}
+		case <-timeout:
+			t.Fatalf("timeout waiting for publication version %d", version)
+			return nil
+		}
+	}
+}
+
+// keyedPubData returns the payload bytes of a pushed keyed publication of a
+// delta subscription: a JSON client gets the data as a JSON string.
+func keyedPubData(t *testing.T, pub *protocol.Publication, protoType ProtocolType) []byte {
+	t.Helper()
+	if protoType == ProtocolTypeJSON {
+		var s string
+		require.NoError(t, json.Unmarshal(pub.Data, &s))
+		return []byte(s)
+	}
+	return pub.Data
+}
+
+// TestKeyedWritePublication_FlushLatestMergedDeltaGoesFull checks that keyed
+// (per-key) delta chains survive FlushLatestPublication merging: two
+// publications of one key landing in the same batch window are merged, and the
+// survivor — the only frame of the window the client gets — must go in full,
+// because the delta's base (the merged-away publication) never reached the
+// client. The next window's publication then goes as a delta against the
+// survivor, which is the base the client holds.
+func TestKeyedWritePublication_FlushLatestMergedDeltaGoesFull(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name      string
+		protoType ProtocolType
+	}{
+		{"JSON", ProtocolTypeJSON},
+		{"Protobuf", ProtocolTypeProtobuf},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			node := defaultNodeNoHandlers()
+			node.config.GetChannelBatchConfig = func(channel string) ChannelBatchConfig {
+				return ChannelBatchConfig{MaxDelay: 100 * time.Millisecond, FlushLatestPublication: true}
+			}
+			defer func() { _ = node.Shutdown(context.Background()) }()
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			transport := newTestTransport(cancel)
+			transport.setProtocolVersion(ProtocolVersion2)
+			transport.setProtocolType(tc.protoType)
+			sink := make(chan []byte, 32)
+			transport.sink = sink
+			newCtx := SetCredentials(ctx, &Credentials{UserID: "user1"})
+			client, _ := newClient(t, newCtx, node, transport)
+			connectClientV2(t, client)
+
+			// Steady state: the client holds v10's data and takes deltas for the key.
+			payload := func(v string) []byte {
+				return []byte(`{"value":"` + strings.Repeat("a", 60) + `_v` + v + `"}`)
+			}
+			dataV10, dataV11 := payload("10"), payload("11")
+			dataV12, dataV13 := payload("12"), payload("13")
+			client.mu.Lock()
+			client.keyed = &keyedState{
+				channels: map[string]*keyedChannelDeltaState{
+					"ch": {deltaType: DeltaTypeFossil},
+				},
+				trackedKeys: map[string]map[string]*keyedKeyState{
+					"ch": {"K": {version: 10, deltaReady: true}},
+				},
+			}
+			client.mu.Unlock()
+
+			// Two publications inside one batch window: merged to v12.
+			pubV11 := &protocol.Publication{Key: "K", Data: dataV11, Version: 11}
+			client.keyedWritePublication("ch", "K", 11, pubV11, buildPreparedPollData(pubV11, dataV10, 10))
+			pubV12 := &protocol.Publication{Key: "K", Data: dataV12, Version: 12}
+			client.keyedWritePublication("ch", "K", 12, pubV12, buildPreparedPollData(pubV12, dataV11, 11))
+
+			// The only frame of the window is the survivor, in full: a delta
+			// against the merged-away v11 would not apply — the client holds v10.
+			pub := readNextKeyedPub(t, sink, tc.protoType, 12)
+			require.False(t, pub.Delta, "the merge survivor must go in full")
+			require.Equal(t, dataV12, keyedPubData(t, pub, tc.protoType))
+
+			// The next window's publication goes as a delta against the survivor —
+			// the base the client holds.
+			pubV13 := &protocol.Publication{Key: "K", Data: dataV13, Version: 13}
+			client.keyedWritePublication("ch", "K", 13, pubV13, buildPreparedPollData(pubV13, dataV12, 12))
+			pub = readNextKeyedPub(t, sink, tc.protoType, 13)
+			require.True(t, pub.Delta, "an unmerged publication must keep its delta")
+			applied, err := fdelta.Apply(dataV12, keyedPubData(t, pub, tc.protoType))
+			require.NoError(t, err, "delta after a merged window must apply against the merged full publication")
+			require.Equal(t, dataV13, applied)
+		})
+	}
 }
 
 // TestCheckTrackExpiration_EarlyReturns covers the three early-return branches

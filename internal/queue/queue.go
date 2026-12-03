@@ -12,6 +12,12 @@ type Item struct {
 	Channel   string
 	Key       string
 	FrameType protocol.FrameType
+	// FullData, when not nil, is an alternative encoding of this message with
+	// full (non-delta) data. A writer which drops earlier messages in favor of
+	// this one (merging) must use FullData instead of Data: Data may be a delta
+	// against a message the receiver never got, while FullData is
+	// self-contained and re-bases the receiver's delta chain on this message.
+	FullData []byte
 }
 
 // Queue is an unbounded queue of Item.

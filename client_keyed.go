@@ -966,7 +966,17 @@ func (c *Client) keyedWritePublication(channel string, key string, pubVersion ui
 		dataToSend = encodedFull
 	}
 
-	if err := c.writeEncodedPushData(dataToSend, channel, pub.Key, protocol.FrameTypePushPublication, batchConfig); err != nil {
+	var fullData []byte
+	if useDelta && batchConfig.FlushLatestPublication {
+		// The publication may be merged in the channel writer with earlier
+		// ones the client never sees: the merge survivor must go in full, so
+		// the client's delta chain is re-based on it (see queue.Item.FullData).
+		// keyState.version advanced here matches the version the full frame
+		// carries, so the next broadcast's delta still applies.
+		fullData = encodedFull
+	}
+
+	if err := c.writeEncodedPushDataWithFull(dataToSend, fullData, channel, pub.Key, protocol.FrameTypePushPublication, batchConfig); err != nil {
 		// Enqueue failed (queue closed/overflow); client is being torn down.
 		// Don't advance state — cleanupKeyed on close will drop it anyway.
 		c.mu.Unlock()

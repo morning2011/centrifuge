@@ -2,6 +2,8 @@ package centrifuge
 
 import (
 	"context"
+	"encoding/json"
+	"io"
 	"strconv"
 	"strings"
 	"sync"
@@ -10,6 +12,7 @@ import (
 
 	"github.com/centrifugal/centrifuge/internal/queue"
 
+	"github.com/centrifugal/fdelta"
 	"github.com/centrifugal/protocol"
 	"github.com/stretchr/testify/require"
 )
@@ -311,6 +314,189 @@ func TestChannelWriter_FlushLatestPerKey_MixedWithNonPub(t *testing.T) {
 	require.Equal(t, []byte("a2"), flushed[1].Data)
 	require.Equal(t, "b", flushed[2].Key)
 	require.Equal(t, []byte("b1"), flushed[2].Data)
+}
+
+// TestChannelWriter_FlushLatestPerKey_MergedDeltaFlushesFull checks that a
+// publication which merged an earlier one away is flushed with its full-data
+// encoding (queue.Item.FullData) when it has one: the dropped publication never
+// reached the client, so a delta against it would not apply. A publication
+// which merged nothing keeps its delta encoding.
+func TestChannelWriter_FlushLatestPerKey_MergedDeltaFlushesFull(t *testing.T) {
+	t.Parallel()
+	var mu sync.Mutex
+	var flushed []queue.Item
+
+	w := newChannelWriter(func(items []queue.Item) error {
+		mu.Lock()
+		flushed = append(flushed, items...)
+		mu.Unlock()
+		return nil
+	})
+
+	config := ChannelBatchConfig{
+		FlushLatestPublication: true,
+		MaxDelay:               100 * time.Millisecond,
+	}
+
+	// Two publications for key "a": the second merges the first away.
+	w.Add(queue.Item{Data: []byte("full-a1"), FrameType: protocol.FrameTypePushPublication, Key: "a"}, config)
+	w.Add(queue.Item{Data: []byte("delta-a2"), FullData: []byte("full-a2"), FrameType: protocol.FrameTypePushPublication, Key: "a"}, config)
+	// A single publication for key "b" merges nothing: its delta goes as is.
+	w.Add(queue.Item{Data: []byte("delta-b1"), FullData: []byte("full-b1"), FrameType: protocol.FrameTypePushPublication, Key: "b"}, config)
+	// A merged publication without FullData (non-delta subscription) keeps its data.
+	w.Add(queue.Item{Data: []byte("c1"), FrameType: protocol.FrameTypePushPublication, Key: "c"}, config)
+	w.Add(queue.Item{Data: []byte("c2"), FrameType: protocol.FrameTypePushPublication, Key: "c"}, config)
+
+	w.close(true)
+
+	mu.Lock()
+	defer mu.Unlock()
+
+	// Latest per key, in last-updated order: "a", "b", "c".
+	require.Len(t, flushed, 3)
+	require.Equal(t, "a", flushed[0].Key)
+	require.Equal(t, []byte("full-a2"), flushed[0].Data, "merged publication must be flushed in full")
+	require.Equal(t, "b", flushed[1].Key)
+	require.Equal(t, []byte("delta-b1"), flushed[1].Data, "unmerged publication must keep its delta")
+	require.Equal(t, "c", flushed[2].Key)
+	require.Equal(t, []byte("c2"), flushed[2].Data)
+}
+
+// readNextSinkPub waits for the next pushed publication on the sink, decoding
+// frames per the client protocol.
+func readNextSinkPub(t *testing.T, sink chan []byte, protoType ProtocolType) *protocol.Publication {
+	t.Helper()
+	timeout := time.After(3 * time.Second)
+	for {
+		select {
+		case data := <-sink:
+			if protoType == ProtocolTypeJSON {
+				decoder := protocol.NewJSONReplyDecoder(data)
+				for {
+					reply, err := decoder.Decode()
+					if err == io.EOF {
+						break
+					}
+					if err != nil {
+						continue
+					}
+					if reply.Push != nil && reply.Push.Pub != nil {
+						return reply.Push.Pub
+					}
+				}
+				continue
+			}
+			reply := &protocol.Reply{}
+			if err := reply.UnmarshalCF(data); err != nil {
+				continue
+			}
+			if reply.Push != nil && reply.Push.Pub != nil {
+				return reply.Push.Pub
+			}
+		case <-timeout:
+			t.Fatal("timeout waiting for pushed publication")
+			return nil
+		}
+	}
+}
+
+// sinkPubData returns the payload bytes of a pushed publication of a delta
+// subscription: a JSON client gets the data as a JSON string.
+func sinkPubData(t *testing.T, pub *protocol.Publication, protoType ProtocolType) []byte {
+	t.Helper()
+	if protoType == ProtocolTypeJSON {
+		var s string
+		require.NoError(t, json.Unmarshal(pub.Data, &s))
+		return []byte(s)
+	}
+	return pub.Data
+}
+
+// TestClientSubscribeDeltaFlushLatestPublication checks that delta subscriptions
+// and FlushLatestPublication batching coexist: publications merged away inside a
+// batch window make the surviving publication go in full (a delta against a
+// publication the client never got would not apply), and the following window's
+// deltas apply against that full publication — the base the client holds.
+func TestClientSubscribeDeltaFlushLatestPublication(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name      string
+		protoType ProtocolType
+	}{
+		{"JSON", ProtocolTypeJSON},
+		{"Protobuf", ProtocolTypeProtobuf},
+	} {
+		tc := tc
+		protoType := tc.protoType
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			node := defaultNodeNoHandlers()
+			node.config.GetChannelBatchConfig = func(channel string) ChannelBatchConfig {
+				return ChannelBatchConfig{
+					MaxDelay:               300 * time.Millisecond,
+					FlushLatestPublication: true,
+				}
+			}
+			defer func() { _ = node.Shutdown(context.Background()) }()
+			node.OnConnect(func(client *Client) {
+				client.OnSubscribe(func(e SubscribeEvent, cb SubscribeCallback) {
+					cb(SubscribeReply{Options: SubscribeOptions{
+						EnablePositioning: true,
+						AllowedDeltaTypes: []DeltaType{DeltaTypeFossil},
+					}}, nil)
+				})
+			})
+
+			ctx, cancelFn := context.WithCancel(context.Background())
+			defer cancelFn()
+			transport := newTestTransport(cancelFn)
+			transport.sink = make(chan []byte, 100)
+			transport.setProtocolType(protoType)
+			transport.setProtocolVersion(ProtocolVersion2)
+			client := newTestConnectedClientWithTransport(t, ctx, node, transport, "42")
+
+			rw := testReplyWriterWrapper()
+			require.NoError(t, client.handleSubscribe(&protocol.SubscribeRequest{
+				Channel: "ch", Delta: string(DeltaTypeFossil),
+			}, &protocol.Command{Id: 1}, time.Now(), rw.rw))
+			require.Len(t, rw.replies, 1)
+			require.Nil(t, rw.replies[0].Error)
+			require.True(t, rw.replies[0].Subscribe.Delta)
+
+			// Distinct prefixes + a long shared body, so fossil emits real deltas.
+			body := strings.Repeat("shared-body-", 12)
+			payloads := [][]byte{
+				[]byte("AAAA-" + body),
+				[]byte("BBBB-" + body),
+				[]byte("CCCC-" + body),
+			}
+			// Three publications inside one batch window: merged to the latest.
+			for _, p := range payloads {
+				_, err := node.Publish("ch", p, WithHistory(10, time.Minute), WithDelta(true))
+				require.NoError(t, err)
+			}
+
+			// The only frame of the window carries the latest publication in FULL.
+			// Without the fix it is a delta against the second publication, which
+			// the client never received — the first frame has no base at all.
+			pub := readNextSinkPub(t, transport.sink, protoType)
+			require.Equal(t, uint64(3), pub.Offset)
+			require.False(t, pub.Delta, "the merge survivor must go in full")
+			require.Equal(t, payloads[2], sinkPubData(t, pub, protoType))
+
+			// The next window carries a single publication: it goes as a delta
+			// against the merged full publication — the base the client holds.
+			nextPayload := []byte("DDDD-" + body)
+			_, err := node.Publish("ch", nextPayload, WithHistory(10, time.Minute), WithDelta(true))
+			require.NoError(t, err)
+			pub = readNextSinkPub(t, transport.sink, protoType)
+			require.Equal(t, uint64(4), pub.Offset)
+			require.True(t, pub.Delta, "an unmerged publication must keep its delta")
+			applied, err := fdelta.Apply(payloads[2], sinkPubData(t, pub, protoType))
+			require.NoError(t, err, "delta after a merged window must apply against the merged full publication")
+			require.Equal(t, nextPayload, applied)
+		})
+	}
 }
 
 // timerCanceler implements the TimerCanceler interface.
