@@ -4,7 +4,6 @@ import (
 	"container/heap"
 	"context"
 	"errors"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -351,17 +350,22 @@ func (e *MemoryMapBroker) expireResultCache() {
 //
 // Lock ordering (acquire in this order to prevent deadlock):
 //
-//	pubLock(ch)  →  mapHub.Lock/RLock  →  mapChannel.mu
+//	pubLock(ch)  →  mapHub.Lock/RLock
 //
-// pubLock: serializes Publish/Remove per channel (including stream.Add and HandlePublication).
-// mapHub.Lock: protects channels map, expiration queues, and channel creation/deletion.
-// mapHub.RLock: concurrent reads of channel state.
-// mapChannel.mu: protects sortedKeys rebuild during getState (held under mapHub.RLock).
+// pubLock: serializes Publish/Remove per shard (including stream.Add and
+// HandlePublication). mapHub.Lock protects channels map, expiration queues,
+// channel creation/deletion, and every channel's state map, score data,
+// order index and stream (memstream.Stream is not thread-safe by itself).
+// mapHub.RLock allows concurrent pagination reads of the same or different
+// channels: the order treap is traversed read-only under RLock and mutated
+// only under mapHub.Lock, so a page costs O(log n + page size) and never
+// rebuilds or sorts the whole channel.
 //
 // expireKeysIteration uses two phases to respect this ordering:
 //
-//	Phase 1: mapHub.Lock — collect expired keys, remove from state.
-//	Phase 2: pubLock → mapHub.Lock — add to stream, deliver events.
+//	Phase 1: mapHub.Lock — collect expired keys, snapshot their state.
+//	Phase 2: pubLock → mapHub.Lock — delete from state and order index,
+//	         add to stream, deliver events.
 type mapHub struct {
 	sync.RWMutex
 	node            *Node
@@ -385,16 +389,25 @@ type mapHub struct {
 }
 
 // mapChannel represents keyed state for a single channel.
+//
+// All fields are guarded by the owning mapHub lock (h.Lock for mutations,
+// h.RLock for reads): the state map and the order index are updated together
+// so every indexed key has a state entry and vice versa.
 type mapChannel struct {
-	mu              sync.Mutex // protects sortedKeys rebuild in getState
-	stream          *memstream.Stream
-	state           map[string]*stateEntry // key -> entry
-	ordered         bool
-	scores          map[string]int64 // key -> score (for ordered state)
-	sortedKeys      []string         // cached sorted keys
-	sortedKeysDirty bool             // true if sortedKeys needs rebuilding
-	lastSortOrdered bool             // tracks whether last sort used ordered or unordered
-	lastSortAsc     bool             // tracks last sort direction for ordered state
+	stream  *memstream.Stream
+	state   map[string]*stateEntry // key -> entry
+	order   *mapStateIndex         // incremental pagination order (never nil)
+	ordered bool                   // score-based (true) or lexicographic key order
+}
+
+// newMapChannel creates an empty channel with its stream and order index.
+func newMapChannel(ordered bool) *mapChannel {
+	return &mapChannel{
+		stream:  memstream.New(),
+		state:   make(map[string]*stateEntry),
+		order:   newMapStateIndex(ordered),
+		ordered: ordered,
+	}
 }
 
 type stateEntry struct {
@@ -714,10 +727,7 @@ func (h *mapHub) expireKeysIteration(nextKeyExpireCheck *int64) {
 				delete(channel.state, event.key)
 				delete(h.keyExpires, chKey)
 				keysRemoved++
-				channel.sortedKeysDirty = true
-				if channel.ordered {
-					delete(channel.scores, event.key)
-				}
+				channel.order.Delete(event.key)
 				if channel.stream != nil {
 					if event.streamSize > 0 {
 						offset, _ := channel.stream.Add(removePub, event.streamSize, 0, "")
@@ -789,16 +799,13 @@ func (h *mapHub) add(ch string, key string, statePub *Publication, streamPub *Pu
 
 	channel, ok := h.channels[ch]
 	if !ok {
-		channel = &mapChannel{
-			stream:  memstream.New(),
-			state:   make(map[string]*stateEntry),
-			ordered: chOpts.ordered,
-			scores:  make(map[string]int64),
-		}
+		channel = newMapChannel(chOpts.ordered)
 		h.channels[ch] = channel
 	} else if chOpts.ordered && !channel.ordered {
 		channel.ordered = true
-		channel.sortedKeysDirty = true
+		// Existing keys were indexed in key-only order; rebuild the index
+		// once with the (score, key) comparator.
+		channel.order.SetOrdered(true)
 	}
 
 	// Canonical check order across brokers: Version → KeyMode → CAS.
@@ -960,11 +967,10 @@ func (h *mapHub) add(ch string, key string, statePub *Publication, streamPub *Pu
 
 		channel.state[key] = entry
 
-		// Mark sorted keys as dirty for any state change
-		channel.sortedKeysDirty = true
-		if chOpts.ordered {
-			channel.scores[key] = opts.score
-		}
+		// Update the incremental order index. A value-only refresh of an
+		// existing key with the same score is a no-op inside Set, so a hot
+		// key update never triggers a sort or tree restructuring.
+		channel.order.Set(key, opts.score)
 
 		// Handle key TTL expiration tracking
 		if chOpts.KeyTTL > 0 {
@@ -1045,12 +1051,9 @@ func (h *mapHub) remove(ch string, key string, chOpts MapChannelOptions, opts Ma
 	// Capture tags before deletion for the removal publication.
 	removeTags = entry.Publication.Tags
 
-	// Remove from state
+	// Remove from state and the incremental order index.
 	delete(channel.state, key)
-	channel.sortedKeysDirty = true // Mark dirty for any removal
-	if channel.ordered {
-		delete(channel.scores, key)
-	}
+	channel.order.Delete(key)
 
 	// Clean up key expiration tracking
 	chKey := h.makeChKey(ch, key)
@@ -1308,9 +1311,10 @@ func (h *mapHub) getState(ch string, opts MapReadStateOptions) (MapStateResult, 
 		}
 	}
 
-	// Channel found — hold RLock for reads, channel.mu for sorted keys.
-	channel.mu.Lock()
-	defer channel.mu.Unlock()
+	// Channel found — hold the hub RLock for the read. The order index is
+	// traversed read-only under RLock; its treap is mutated only while the
+	// hub write lock is held by Publish/Remove/key-expiration, so the page
+	// is a consistent snapshot and no per-channel sort or rebuild happens.
 	defer h.RUnlock()
 
 	var streamPosition StreamPosition
@@ -1342,97 +1346,48 @@ func (h *mapHub) getState(ch string, opts MapReadStateOptions) (MapStateResult, 
 		return MapStateResult{Position: streamPosition}, nil
 	}
 
-	var pubs []*Publication
-
-	// Rebuild sorted keys if dirty or sort order/direction changed since last call.
-	wantOrdered := channel.ordered
-	wantAsc := opts.Asc
-	if channel.sortedKeysDirty || len(channel.sortedKeys) != len(channel.state) ||
-		channel.lastSortOrdered != wantOrdered || (wantOrdered && channel.lastSortAsc != wantAsc) {
-		channel.sortedKeys = make([]string, 0, len(channel.state))
-		for key := range channel.state {
-			channel.sortedKeys = append(channel.sortedKeys, key)
-		}
-
-		if wantOrdered {
-			sort.Slice(channel.sortedKeys, func(i, j int) bool {
-				si := channel.scores[channel.sortedKeys[i]]
-				sj := channel.scores[channel.sortedKeys[j]]
-				if si != sj {
-					if wantAsc {
-						return si < sj
-					}
-					return si > sj
-				}
-				if wantAsc {
-					return channel.sortedKeys[i] < channel.sortedKeys[j]
-				}
-				return channel.sortedKeys[i] > channel.sortedKeys[j]
-			})
-		} else {
-			sort.Strings(channel.sortedKeys)
-		}
-		channel.sortedKeysDirty = false
-		channel.lastSortOrdered = wantOrdered
-		channel.lastSortAsc = wantAsc
-	}
-
-	totalKeys := len(channel.sortedKeys)
-	if totalKeys == 0 {
-		return MapStateResult{Position: streamPosition}, nil
-	}
-
-	// Key-based cursor pagination for continuity during concurrent modifications.
-	// Instead of integer offset (which shifts when entries are added/removed),
-	// we use the last seen key as cursor. This ensures:
-	// - Entries that move across cursor boundary are modified (new offset) -> in stream
-	// - No entries are permanently skipped
-	// - Duplicates are filtered by offset > streamPos or deduped by key
-
-	var startIdx int
+	// Key/tuple-based cursor pagination for continuity during concurrent
+	// modifications. The cursor is the last returned entry's order
+	// boundary; the next page starts strictly after it in the established
+	// order (lexicographic key for unordered, score+key for ordered, with
+	// the default ordered direction being the reverse canonical order).
+	// This matches the old sort-based cursor boundaries exactly while each
+	// page costs O(log n + page size) instead of a full O(n log n) sort.
+	var boundary *mapOrderBoundary
 	if opts.Cursor != "" {
-		if channel.ordered {
-			startIdx = findOrderedCursorPosition(channel.sortedKeys, channel.scores, opts.Cursor, opts.Asc)
-		} else {
-			// Unordered cursor: just the key (lexicographic)
-			startIdx = findUnorderedCursorPosition(channel.sortedKeys, opts.Cursor)
-		}
+		b := parseMapStateCursor(opts.Cursor, channel.ordered)
+		boundary = &b
+	}
+	asc := true
+	if channel.ordered {
+		asc = opts.Asc
 	}
 
-	if startIdx >= totalKeys {
+	keys, lastBoundary, hasMore := channel.order.page(asc, boundary, opts.Limit)
+	if len(keys) == 0 {
 		return MapStateResult{Position: streamPosition}, nil
 	}
 
-	endIdx := totalKeys
 	cursor := ""
-
-	if opts.Limit > 0 {
-		endIdx = startIdx + opts.Limit
-		if endIdx > totalKeys {
-			endIdx = totalKeys
-		}
-
-		// Set cursor to last key in this page (for next page)
-		if endIdx < totalKeys {
-			lastKey := channel.sortedKeys[endIdx-1]
-			if channel.ordered {
-				// ordered cursor: "score\x00key"
-				lastScore := channel.scores[lastKey]
-				cursor = MakeOrderedCursor(strconv.FormatInt(lastScore, 10), lastKey)
-			} else {
-				// Unordered cursor: just the key
-				cursor = lastKey
-			}
+	// Emit a cursor only when another page exists, and encode the last key
+	// of THIS page (the previous implementation set the cursor from
+	// sortedKeys[endIdx-1] exactly when endIdx < totalKeys).
+	if opts.Limit > 0 && hasMore && lastBoundary != nil {
+		if channel.ordered {
+			// ordered cursor: "score\x00key"
+			cursor = MakeOrderedCursor(strconv.FormatInt(lastBoundary.score, 10), lastBoundary.key)
+		} else {
+			// Unordered cursor: just the key
+			cursor = lastBoundary.key
 		}
 	}
 
-	// Build only the pubs we need (avoids allocating full slice then slicing)
-	pubs = make([]*Publication, endIdx-startIdx)
-	for i := startIdx; i < endIdx; i++ {
-		key := channel.sortedKeys[i]
-		entry := channel.state[key]
-		// Return the stored Publication pointer directly - it already has Key and Offset set
-		pubs[i-startIdx] = entry.Publication
+	// Return the stored Publication pointers directly - they already have
+	// Key and Offset set. Index and state are updated atomically under the
+	// hub lock, so every indexed key has a state entry.
+	pubs := make([]*Publication, len(keys))
+	for i, key := range keys {
+		pubs[i] = channel.state[key].Publication
 	}
 
 	return MapStateResult{Publications: pubs, Position: streamPosition, Cursor: cursor}, nil
@@ -1460,19 +1415,18 @@ func (h *mapHub) getStats(ch string) (MapStats, error) {
 func (h *mapHub) createStreamPosition(ch string) StreamPosition {
 	channel, ok := h.channels[ch]
 	if !ok {
-		stream := memstream.New()
-		h.channels[ch] = &mapChannel{
-			stream: stream,
-			state:  make(map[string]*stateEntry),
-			scores: make(map[string]int64),
-		}
+		channel = newMapChannel(false)
+		h.channels[ch] = channel
 		return StreamPosition{
 			Offset: 0,
-			Epoch:  stream.Epoch(),
+			Epoch:  channel.stream.Epoch(),
 		}
 	}
 	if channel.stream == nil {
 		channel.stream = memstream.New()
+	}
+	if channel.order == nil {
+		channel.order = newMapStateIndex(channel.ordered)
 	}
 	return StreamPosition{
 		Offset: channel.stream.Top(),
