@@ -6,8 +6,6 @@ import (
 	"fmt"
 	"hash/fnv"
 	"os"
-	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -1822,26 +1820,7 @@ func (n *Node) historyWithOptions(ch string, opts HistoryOptions) (HistoryResult
 }
 
 func (n *Node) historySingleFlight(ch string, opts HistoryOptions) (HistoryResult, error) {
-	var builder strings.Builder
-	builder.WriteString("channel:")
-	builder.WriteString(ch)
-	if opts.Filter.Since != nil {
-		builder.WriteString(",offset:")
-		builder.WriteString(strconv.FormatUint(opts.Filter.Since.Offset, 10))
-		builder.WriteString(",epoch:")
-		builder.WriteString(opts.Filter.Since.Epoch)
-	}
-	builder.WriteString(",limit:")
-	builder.WriteString(strconv.Itoa(opts.Filter.Limit))
-	builder.WriteString(",reverse:")
-	builder.WriteString(strconv.FormatBool(opts.Filter.Reverse))
-	builder.WriteString(",meta_ttl:")
-	builder.WriteString(opts.MetaTTL.String())
-	if opts.MetaTTLInitial != 0 {
-		builder.WriteString(",meta_ttl_initial:")
-		builder.WriteString(opts.MetaTTLInitial.String())
-	}
-	key := builder.String()
+	key := historySingleFlightKey(ch, opts)
 
 	result, err, _ := historyGroup.Do(key, func() (any, error) {
 		return n.history(ch, opts)
@@ -2368,30 +2347,6 @@ func (n *Node) MapStateRead(ctx context.Context, ch string, opts MapReadStateOpt
 	return mapBroker.ReadState(ctx, ch, opts)
 }
 
-func (n *Node) mapStateKey(ch string, opts MapReadStateOptions) string {
-	var builder strings.Builder
-	builder.WriteString(ch)
-	builder.WriteString(",cursor:")
-	builder.WriteString(opts.Cursor)
-	builder.WriteString(",limit:")
-	builder.WriteString(strconv.Itoa(opts.Limit))
-	builder.WriteString(",key:")
-	builder.WriteString(opts.Key)
-	if opts.Asc {
-		builder.WriteString(",asc:1")
-	}
-	if opts.AllowCached {
-		builder.WriteString(",cached:1")
-	}
-	if opts.Revision != nil {
-		builder.WriteString(",rev_offset:")
-		builder.WriteString(strconv.FormatUint(opts.Revision.Offset, 10))
-		builder.WriteString(",rev_epoch:")
-		builder.WriteString(opts.Revision.Epoch)
-	}
-	return builder.String()
-}
-
 // MapStreamRead retrieves keyed stream for a channel.
 func (n *Node) MapStreamRead(ctx context.Context, ch string, opts MapReadStreamOptions) (MapStreamResult, error) {
 	mapBroker := n.getMapBroker(ch)
@@ -2435,22 +2390,6 @@ func (n *Node) MapStreamRead(ctx context.Context, ch string, opts MapReadStreamO
 	}
 
 	return result, nil
-}
-
-func (n *Node) mapStreamKey(ch string, opts MapReadStreamOptions) string {
-	var builder strings.Builder
-	builder.WriteString(ch)
-	if opts.Filter.Since != nil {
-		builder.WriteString(",since_offset:")
-		builder.WriteString(strconv.FormatUint(opts.Filter.Since.Offset, 10))
-		builder.WriteString(",since_epoch:")
-		builder.WriteString(opts.Filter.Since.Epoch)
-	}
-	builder.WriteString(",limit:")
-	builder.WriteString(strconv.Itoa(opts.Filter.Limit))
-	builder.WriteString(",reverse:")
-	builder.WriteString(strconv.FormatBool(opts.Filter.Reverse))
-	return builder.String()
 }
 
 // mapStreamPosition returns the current stream position for a map channel.
