@@ -167,6 +167,26 @@ func (h *Hub) UserConnections(userID string) map[string]*Client {
 	return h.connShards[index(userID, numHubShards)].userConnections(userID)
 }
 
+// reserveUserConnection atomically checks the per-user connection limit and
+// reserves one slot for a connection whose connect is in progress. The count
+// includes both registered connections (users) and reservations of connects
+// not yet registered (connecting), so concurrent connects for the same user
+// are serialized at the limit: a burst can never reserve more than limit
+// slots. The reservation is consumed by connShard.add when the connection is
+// registered, or returned with releaseUserConnection on every other connect
+// outcome. Returns false when the user is already at the limit.
+func (h *Hub) reserveUserConnection(userID, clientID string, limit int) bool {
+	return h.connShards[index(userID, numHubShards)].reserveUserConnection(userID, clientID, limit)
+}
+
+// releaseUserConnection returns a reservation made by reserveUserConnection.
+// Idempotent: releasing a reservation that was already consumed (by add) or
+// never made is a no-op, so every connect exit path can call it without
+// tracking whether registration happened.
+func (h *Hub) releaseUserConnection(userID, clientID string) {
+	h.connShards[index(userID, numHubShards)].releaseUserConnection(userID, clientID)
+}
+
 func (h *Hub) refresh(userID string, clientID, sessionID string, labelFilter *FilterNode, opts ...RefreshOption) error {
 	return h.connShards[index(userID, numHubShards)].refresh(userID, clientID, sessionID, labelFilter, opts...)
 }
@@ -334,12 +354,23 @@ type connShard struct {
 	clients map[string]*Client
 	// registry to hold active client connections grouped by user.
 	users map[string]map[string]struct{}
+	// connecting holds per-user reservations of connections whose connect is
+	// in progress: their UserConnectionLimit check already succeeded but
+	// addClient has not run yet. Without this gap a burst of concurrent connects
+	// for the same user would all pass the check against the registered users
+	// map and exceed the limit. A reservation is made atomically with the limit
+	// check in reserveUserConnection, consumed in add when the connection is
+	// registered, and released by releaseUserConnection on every other connect
+	// exit (failure, close before registration). Keyed by uid so a release is
+	// idempotent and pairs exactly with its reservation.
+	connecting map[string]map[string]struct{}
 }
 
 func newConnShard() *connShard {
 	return &connShard{
-		clients: make(map[string]*Client),
-		users:   make(map[string]map[string]struct{}),
+		clients:    make(map[string]*Client),
+		users:      make(map[string]map[string]struct{}),
+		connecting: make(map[string]map[string]struct{}),
 	}
 }
 
@@ -667,6 +698,38 @@ func (h *connShard) userConnections(userID string) map[string]*Client {
 	return connections
 }
 
+// reserveUserConnection reserves one connection slot for userID under the
+// shard lock, counting both registered connections and in-flight reservations.
+// See Hub.reserveUserConnection for the race this closes.
+func (h *connShard) reserveUserConnection(userID, clientID string, limit int) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.users[userID])+len(h.connecting[userID]) >= limit {
+		return false
+	}
+	reserved, ok := h.connecting[userID]
+	if !ok {
+		reserved = make(map[string]struct{})
+		h.connecting[userID] = reserved
+	}
+	reserved[clientID] = struct{}{}
+	return true
+}
+
+// releaseUserConnection drops a reservation made by reserveUserConnection.
+// A reservation already consumed by add is no longer present, so this is a
+// no-op and can run on every connect exit path.
+func (h *connShard) releaseUserConnection(userID, clientID string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if reserved, ok := h.connecting[userID]; ok {
+		delete(reserved, clientID)
+		if len(reserved) == 0 {
+			delete(h.connecting, userID)
+		}
+	}
+}
+
 // Add connection into clientHub connections registry.
 // add registers a client connection. Returns true if this was a new
 // registration (the uid was not already present), so callers can keep the
@@ -685,6 +748,16 @@ func (h *connShard) add(c *Client) bool {
 		h.users[user] = make(map[string]struct{})
 	}
 	h.users[user][uid] = struct{}{}
+	// Consume the slot reserved in reserveUserConnection. The reservation and
+	// this registration count the same connection against the limit, so the
+	// total (registered + reserved) does not change here; add without a prior
+	// reservation (tests, internal callers) is unaffected.
+	if reserved, ok := h.connecting[user]; ok {
+		delete(reserved, uid)
+		if len(reserved) == 0 {
+			delete(h.connecting, user)
+		}
+	}
 	return !existed
 }
 

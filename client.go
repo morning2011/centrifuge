@@ -4080,9 +4080,17 @@ func (c *Client) connectCmd(req *protocol.ConnectRequest, cmd *protocol.Command,
 		c.node.logger.log(newLogEntry(LogLevelDebug, "client authenticated", map[string]any{"client": c.uid, "user": c.user}))
 	}
 
-	if userConnectionLimit > 0 && user != "" && len(c.node.hub.UserConnections(user)) >= userConnectionLimit {
-		c.node.logger.log(newLogEntry(LogLevelInfo, "limit of connections for user reached", map[string]any{"user": user, "client": c.uid, "limit": userConnectionLimit}))
-		return DisconnectConnectionLimit
+	if userConnectionLimit > 0 && user != "" {
+		// Reserve the slot atomically with the limit check. The reservation
+		// counts this in-progress connect alongside the user's registered
+		// connections, so concurrent connects for the same user are bounded by
+		// the limit instead of all racing a check that runs before any of them
+		// registers. addClient consumes it; any other exit releases it.
+		if !c.node.hub.reserveUserConnection(user, c.uid, userConnectionLimit) {
+			c.node.logger.log(newLogEntry(LogLevelInfo, "limit of connections for user reached", map[string]any{"user": user, "client": c.uid, "limit": userConnectionLimit}))
+			return DisconnectConnectionLimit
+		}
+		defer c.node.hub.releaseUserConnection(user, c.uid)
 	}
 
 	c.mu.RLock()

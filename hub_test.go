@@ -2998,6 +2998,76 @@ func TestHubConnections_NonEmpty(t *testing.T) {
 	require.Contains(t, conns, c.uid)
 }
 
+// TestConnShardUserConnectionReservation exercises the reserve/add/release
+// state machine directly: reservations count against the limit alongside
+// registered connections, add consumes a reservation without changing the
+// total, remove frees the slot, and release is idempotent.
+func TestConnShardUserConnectionReservation(t *testing.T) {
+	t.Parallel()
+	node := defaultNodeNoHandlers()
+	defer func() { _ = node.Shutdown(context.Background()) }()
+
+	const user = "u-limit"
+	const limit = 3
+	shard := node.hub.connShards[index(user, numHubShards)]
+
+	// Three reservations fill the limit while nothing is registered yet.
+	require.True(t, shard.reserveUserConnection(user, "c1", limit))
+	require.True(t, shard.reserveUserConnection(user, "c2", limit))
+	require.True(t, shard.reserveUserConnection(user, "c3", limit))
+	require.False(t, shard.reserveUserConnection(user, "c4", limit), "fourth reservation must exceed the limit")
+
+	// Registering c1 consumes its reservation: the registered count rises and
+	// the reserved count falls by one, so the total stays at the limit and c4
+	// still cannot reserve. newTestClient leaves c.user empty (connectCmd would
+	// set it), so assign it explicitly for the shard placement.
+	c1 := newTestClient(t, node, user)
+	c1.user = user
+	c1.uid = "c1"
+	shard.add(c1)
+	require.False(t, shard.reserveUserConnection(user, "c4", limit))
+
+	shard.mu.RLock()
+	require.Len(t, shard.users[user], 1)      // c1 registered.
+	require.Len(t, shard.connecting[user], 2) // c2 and c3 still reserved.
+	shard.mu.RUnlock()
+
+	// Releasing the reservation c1 no longer holds is a no-op (already consumed).
+	shard.releaseUserConnection(user, "c1")
+	shard.mu.RLock()
+	require.Len(t, shard.connecting[user], 2)
+	shard.mu.RUnlock()
+
+	// Disconnecting the registered c1 frees its slot: the total drops to two,
+	// so c4 can now reserve.
+	require.True(t, shard.remove(c1))
+	require.True(t, shard.reserveUserConnection(user, "c4", limit))
+	require.False(t, shard.reserveUserConnection(user, "c5", limit))
+
+	// c2 abandons its connect: its slot returns and c5 can take it at once.
+	shard.releaseUserConnection(user, "c2")
+	require.True(t, shard.reserveUserConnection(user, "c5", limit))
+
+	// Double release and release of an unknown user are safe and never leave
+	// empty maps behind (c3, c4, c5 still reserve the entry).
+	shard.releaseUserConnection(user, "c2")
+	shard.releaseUserConnection(user, "missing-user")
+	shard.mu.RLock()
+	reserved, present := shard.connecting[user]
+	require.True(t, present)
+	require.NotContains(t, reserved, "c2")
+	require.ElementsMatch(t, []string{"c3", "c4", "c5"}, mapsKeys(reserved))
+	shard.mu.RUnlock()
+}
+
+func mapsKeys(m map[string]struct{}) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	return out
+}
+
 // ---------------------------------------------------------------------------
 // hub.go broadcastJoin / broadcastLeave Protobuf path
 // ---------------------------------------------------------------------------

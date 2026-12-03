@@ -1571,6 +1571,172 @@ func TestUserConnectionLimit(t *testing.T) {
 	require.Equal(t, DisconnectConnectionLimit, err)
 }
 
+// TestUserConnectionLimitConcurrentConnects opens many connections for the same
+// user whose OnConnecting handlers all block until every connect has reached the
+// limit check. Without an atomic check-and-reserve the limit is evaluated before
+// any connection registers, so all of them pass and the node ends with more
+// connections than the configured limit. With reservations only limit of them
+// can succeed and the rest must get DisconnectConnectionLimit.
+//
+// Not parallel: it installs a blocking OnConnecting handler on its own node.
+func TestUserConnectionLimitConcurrentConnects(t *testing.T) {
+	const limit = 3
+	const total = 12
+	node := defaultTestNode()
+	node.config.UserConnectionLimit = limit
+	defer func() { _ = node.Shutdown(context.Background()) }()
+
+	entered := make(chan struct{}, total)
+	release := make(chan struct{})
+	node.OnConnecting(func(_ context.Context, e ConnectEvent) (ConnectReply, error) {
+		entered <- struct{}{}
+		<-release
+		return ConnectReply{Credentials: &Credentials{UserID: "42"}}, nil
+	})
+
+	clients := make([]*Client, total)
+	errs := make([]error, total)
+	var wg sync.WaitGroup
+	wg.Add(total)
+	for i := 0; i < total; i++ {
+		transport := newTestTransport(func() {})
+		transport.sink = make(chan []byte, 16)
+		ctx := SetCredentials(context.Background(), &Credentials{UserID: "42"})
+		client, _ := newClient(t, ctx, node, transport)
+		clients[i] = client
+		go func(i int) {
+			defer wg.Done()
+			rwWrapper := testReplyWriterWrapper()
+			errs[i] = client.connectCmd(&protocol.ConnectRequest{}, &protocol.Command{}, time.Now(), rwWrapper.rw)
+		}(i)
+	}
+
+	// Wait until every connect is parked inside OnConnecting, i.e. before the
+	// limit check, then release them all at once so the checks race.
+	for i := 0; i < total; i++ {
+		<-entered
+	}
+	close(release)
+	wg.Wait()
+
+	var accepted, rejected int
+	for _, err := range errs {
+		switch err {
+		case nil:
+			accepted++
+		case DisconnectConnectionLimit:
+			rejected++
+		default:
+			require.Failf(t, "unexpected connect error", "%v", err)
+		}
+	}
+	require.Equal(t, limit, accepted, "more connections accepted than the limit allows")
+	require.Equal(t, total-limit, rejected)
+	require.Len(t, node.hub.UserConnections("42"), limit)
+
+	// Nothing reserved must remain after every connect settled: the shard's
+	// connecting map has to be empty.
+	shard := node.hub.connShards[index("42", numHubShards)]
+	shard.mu.RLock()
+	require.Empty(t, shard.connecting)
+	shard.mu.RUnlock()
+}
+
+// TestUserConnectionLimitFailedConnectReleasesSlot checks that a connect which
+// fails after reserving a slot returns it, so a later connect is not rejected
+// for a connection that never registered.
+//
+// Not parallel: it installs an OnConnecting handler on its own node.
+func TestUserConnectionLimitFailedConnectReleasesSlot(t *testing.T) {
+	node := defaultTestNode()
+	node.config.UserConnectionLimit = 1
+	defer func() { _ = node.Shutdown(context.Background()) }()
+
+	attempt := 0
+	node.OnConnecting(func(_ context.Context, e ConnectEvent) (ConnectReply, error) {
+		attempt++
+		if attempt == 1 {
+			// After the limit check, before registration: the reservation must
+			// be released when this error unwinds connectCmd.
+			return ConnectReply{}, ErrorPermissionDenied
+		}
+		return ConnectReply{Credentials: &Credentials{UserID: "42"}}, nil
+	})
+
+	transport := newTestTransport(func() {})
+	firstCtx := SetCredentials(context.Background(), &Credentials{UserID: "42"})
+	first, _ := newClient(t, firstCtx, node, transport)
+	err := first.connectCmd(&protocol.ConnectRequest{}, &protocol.Command{}, time.Now(), testReplyWriterWrapper().rw)
+	require.Equal(t, ErrorPermissionDenied, err)
+
+	shard := node.hub.connShards[index("42", numHubShards)]
+	shard.mu.RLock()
+	require.Empty(t, shard.connecting, "failed connect leaked its reservation")
+	shard.mu.RUnlock()
+
+	// The slot is free again: the retry must be accepted rather than rejected
+	// with DisconnectConnectionLimit.
+	secondTransport := newTestTransport(func() {})
+	secondTransport.sink = make(chan []byte, 16)
+	secondCtx := SetCredentials(context.Background(), &Credentials{UserID: "42"})
+	second, _ := newClient(t, secondCtx, node, secondTransport)
+	rwWrapper := testReplyWriterWrapper()
+	require.NoError(t, second.connectCmd(&protocol.ConnectRequest{}, &protocol.Command{}, time.Now(), rwWrapper.rw))
+	require.Len(t, node.hub.UserConnections("42"), 1)
+}
+
+// TestUserConnectionLimitClosedConnectReleasesSlot checks that a connection
+// closed while its connect is in progress (after the limit check, before
+// registration) releases the reserved slot so the user can connect again.
+//
+// Not parallel: it installs a blocking OnConnecting handler on its own node.
+func TestUserConnectionLimitClosedConnectReleasesSlot(t *testing.T) {
+	node := defaultTestNode()
+	node.config.UserConnectionLimit = 1
+	defer func() { _ = node.Shutdown(context.Background()) }()
+
+	entered := make(chan struct{})
+	var signalOnce sync.Once
+	release := make(chan struct{})
+	node.OnConnecting(func(_ context.Context, e ConnectEvent) (ConnectReply, error) {
+		signalOnce.Do(func() { close(entered) })
+		<-release
+		return ConnectReply{Credentials: &Credentials{UserID: "42"}}, nil
+	})
+
+	transport := newTestTransport(func() {})
+	transport.sink = make(chan []byte, 16)
+	ctx := SetCredentials(context.Background(), &Credentials{UserID: "42"})
+	client, _ := newClient(t, ctx, node, transport)
+
+	connectDone := make(chan error, 1)
+	go func() {
+		connectDone <- client.connectCmd(&protocol.ConnectRequest{}, &protocol.Command{}, time.Now(), testReplyWriterWrapper().rw)
+	}()
+	<-entered
+
+	// Close while the connect is parked: the statusClosed path after the limit
+	// check must release the reservation.
+	require.NoError(t, client.close(DisconnectConnectionClosed))
+	close(release)
+	err := <-connectDone
+	require.Equal(t, DisconnectConnectionClosed, err)
+
+	shard := node.hub.connShards[index("42", numHubShards)]
+	shard.mu.RLock()
+	require.Empty(t, shard.connecting, "closed connect leaked its reservation")
+	shard.mu.RUnlock()
+
+	// The slot is available again for a fresh connection.
+	secondTransport := newTestTransport(func() {})
+	secondTransport.sink = make(chan []byte, 16)
+	secondCtx := SetCredentials(context.Background(), &Credentials{UserID: "42"})
+	second, _ := newClient(t, secondCtx, node, secondTransport)
+	rwWrapper := testReplyWriterWrapper()
+	require.NoError(t, second.connectCmd(&protocol.ConnectRequest{}, &protocol.Command{}, time.Now(), rwWrapper.rw))
+	require.Len(t, node.hub.UserConnections("42"), 1)
+}
+
 type testContextKey int
 
 var keyTest testContextKey = 1
