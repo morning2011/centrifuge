@@ -1,7 +1,6 @@
 package centrifuge
 
 import (
-	"container/heap"
 	"context"
 	"errors"
 	"sort"
@@ -10,8 +9,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/centrifugal/centrifuge/internal/expiry"
 	"github.com/centrifugal/centrifuge/internal/memstream"
-	"github.com/centrifugal/centrifuge/internal/priority"
 )
 
 // MemoryMapBroker is builtin default MapBroker which allows running Centrifuge-based
@@ -29,8 +28,7 @@ type MemoryMapBroker struct {
 	pubLocks          map[int]*sync.Mutex
 	resultCache       map[string]map[string]resultCacheEntry // ch -> idempotencyKey -> entry
 	resultCacheMu     sync.RWMutex
-	nextExpireCheck   int64
-	resultExpireQueue priority.Queue
+	resultExpireQueue *expiry.Queue // deadlines in Unix milliseconds.
 }
 
 type resultCacheEntry struct {
@@ -53,11 +51,12 @@ func NewMemoryMapBroker(n *Node, _ MemoryMapBrokerConfig) (*MemoryMapBroker, err
 	mapHub := newMapHub(n, pubLocks, closeCh)
 	mapHub.setChannelOptionsResolver(n.config.Map.GetMapChannelOptions)
 	e := &MemoryMapBroker{
-		node:        n,
-		mapHub:      mapHub,
-		pubLocks:    pubLocks,
-		closeCh:     closeCh,
-		resultCache: make(map[string]map[string]resultCacheEntry),
+		node:              n,
+		mapHub:            mapHub,
+		pubLocks:          pubLocks,
+		closeCh:           closeCh,
+		resultCache:       make(map[string]map[string]resultCacheEntry),
+		resultExpireQueue: expiry.New(),
 	}
 	return e, nil
 }
@@ -272,10 +271,7 @@ func (e *MemoryMapBroker) saveResultToCache(ch string, key string, sp StreamPosi
 	expireAt := time.Now().UnixMilli() + resultExpireMs
 	chCache[key] = resultCacheEntry{Position: sp, ExpireAt: expireAt}
 	cacheKey := ch + "\x00" + key
-	heap.Push(&e.resultExpireQueue, &priority.Item{Value: cacheKey, Priority: expireAt})
-	if e.nextExpireCheck == 0 || e.nextExpireCheck > expireAt {
-		e.nextExpireCheck = expireAt
-	}
+	e.resultExpireQueue.Schedule(cacheKey, expireAt)
 }
 
 func (e *MemoryMapBroker) clearResultCache(ch string) {
@@ -285,66 +281,39 @@ func (e *MemoryMapBroker) clearResultCache(ch string) {
 }
 
 func (e *MemoryMapBroker) expireResultCache() {
-	var nextExpireCheck int64
-	timer := time.NewTimer(time.Second)
-	defer timer.Stop()
-	for {
-		select {
-		case <-timer.C:
-		case <-e.closeCh:
+	expiry.Every(time.Second, e.closeCh, func() {
+		e.resultCacheMu.Lock()
+		defer e.resultCacheMu.Unlock()
+		now := time.Now().UnixMilli()
+		if e.resultExpireQueue.NextCheck() == 0 || e.resultExpireQueue.NextCheck() > now {
 			return
 		}
-		e.resultCacheMu.Lock()
-		now := time.Now().UnixMilli()
-		if e.nextExpireCheck == 0 || e.nextExpireCheck > now {
-			e.resultCacheMu.Unlock()
-			timer.Reset(time.Second)
-			continue
-		}
-		nextExpireCheck = 0
-		for e.resultExpireQueue.Len() > 0 {
-			item := heap.Pop(&e.resultExpireQueue).(*priority.Item)
-			expireAt := item.Priority
-			if expireAt > now {
-				heap.Push(&e.resultExpireQueue, item)
-				nextExpireCheck = expireAt
-				break
+		e.resultExpireQueue.Due(now, func(combined string) bool {
+			idx := strings.IndexByte(combined, '\x00')
+			if idx < 0 {
+				return true
 			}
-			combined := item.Value
-			if idx := strings.IndexByte(combined, '\x00'); idx >= 0 {
-				ch := combined[:idx]
-				key := combined[idx+1:]
-				if chCache, ok := e.resultCache[ch]; ok {
-					if entry, keyOk := chCache[key]; keyOk && entry.ExpireAt <= now {
-						delete(chCache, key)
-						if len(chCache) == 0 {
-							delete(e.resultCache, ch)
-						}
-					}
+			chCache, ok := e.resultCache[combined[:idx]]
+			if !ok {
+				return true
+			}
+			entry, keyOk := chCache[combined[idx+1:]]
+			if !keyOk {
+				return true
+			}
+			if entry.ExpireAt <= now {
+				delete(chCache, combined[idx+1:])
+				if len(chCache) == 0 {
+					delete(e.resultCache, combined[:idx])
 				}
+				return true
 			}
-		}
-		// Compact heap when stale entries accumulate excessively.
-		var totalCacheEntries int
-		for _, chCache := range e.resultCache {
-			totalCacheEntries += len(chCache)
-		}
-		if e.resultExpireQueue.Len() > 2*totalCacheEntries+100 {
-			e.resultExpireQueue = priority.MakeQueue()
-			for ch, chCache := range e.resultCache {
-				for key, entry := range chCache {
-					cacheKey := ch + "\x00" + key
-					heap.Push(&e.resultExpireQueue, &priority.Item{Value: cacheKey, Priority: entry.ExpireAt})
-				}
-			}
-			if e.resultExpireQueue.Len() > 0 {
-				nextExpireCheck = e.resultExpireQueue[0].Priority
-			}
-		}
-		e.nextExpireCheck = nextExpireCheck
-		e.resultCacheMu.Unlock()
-		timer.Reset(time.Second)
-	}
+			// The entry was rescheduled with a later deadline: keep its
+			// deadline until that time.
+			return false
+		})
+		e.resultExpireQueue.Compact()
+	})
 }
 
 // mapHub manages keyed state for all channels.
@@ -364,21 +333,18 @@ func (e *MemoryMapBroker) expireResultCache() {
 //	Phase 2: pubLock → mapHub.Lock — add to stream, deliver events.
 type mapHub struct {
 	sync.RWMutex
-	node            *Node
-	channels        map[string]*mapChannel
-	nextExpireCheck int64
-	expireQueue     priority.Queue
-	expires         map[string]int64
-	nextRemoveCheck int64
-	removeQueue     priority.Queue
-	removes         map[string]int64
+	node     *Node
+	channels map[string]*mapChannel
+	// expireQueue clears the stream of a channel (StreamTTL) while keeping
+	// its position, removeQueue drops the whole channel (MetaTTL) and
+	// keyExpireQueue expires individual state keys (KeyTTL). All schedule in
+	// Unix milliseconds.
+	expireQueue    *expiry.Queue
+	removeQueue    *expiry.Queue
+	keyExpireQueue *expiry.Queue
 	// initialMetaTTL is Config.HistoryMetaTTLInitial (0: off).
-	initialMetaTTL time.Duration
-	closeCh        chan struct{}
-	// Key TTL tracking
-	nextKeyExpireCheck     int64
-	keyExpireQueue         priority.Queue                         // priority queue of {ch:key, expireAt}
-	keyExpires             map[string]int64                       // "ch:key" -> expireAt
+	initialMetaTTL         time.Duration
+	closeCh                chan struct{}
 	eventHandler           BrokerEventHandler                     // for publishing removal events
 	channelOptionsResolver func(channel string) MapChannelOptions // for key expiration events
 	pubLocks               map[int]*sync.Mutex                    // for ordering HandlePublication calls
@@ -411,13 +377,10 @@ func newMapHub(node *Node, pubLocks map[int]*sync.Mutex, closeCh chan struct{}) 
 	return &mapHub{
 		node:           node,
 		channels:       make(map[string]*mapChannel),
-		expireQueue:    priority.MakeQueue(),
-		expires:        make(map[string]int64),
-		removeQueue:    priority.MakeQueue(),
-		removes:        make(map[string]int64),
+		expireQueue:    expiry.New(),
+		removeQueue:    expiry.New(),
+		keyExpireQueue: expiry.New(),
 		closeCh:        closeCh,
-		keyExpireQueue: priority.MakeQueue(),
-		keyExpires:     make(map[string]int64),
 		pubLocks:       pubLocks,
 		initialMetaTTL: node.config.HistoryMetaTTLInitial,
 	}
@@ -436,97 +399,39 @@ func (h *mapHub) setEventHandler(handler BrokerEventHandler) {
 }
 
 func (h *mapHub) runCleanups() {
-	go h.expireStreams()
-	go h.removeChannels()
-	go h.expireKeys()
+	go expiry.Every(time.Second, h.closeCh, h.expireStreams)
+	go expiry.Every(time.Second, h.closeCh, h.removeChannels)
+	go expiry.Every(time.Second, h.closeCh, h.expireKeys)
 }
 
 func (h *mapHub) expireStreams() {
-	var nextExpireCheck int64
-	timer := time.NewTimer(time.Second)
-	defer timer.Stop()
-	for {
-		select {
-		case <-timer.C:
-		case <-h.closeCh:
-			return
-		}
-		h.Lock()
-		if h.nextExpireCheck == 0 || h.nextExpireCheck > time.Now().UnixMilli() {
-			h.Unlock()
-			timer.Reset(time.Second)
-			continue
-		}
-		nextExpireCheck = 0
-		for h.expireQueue.Len() > 0 {
-			item := heap.Pop(&h.expireQueue).(*priority.Item)
-			expireAt := item.Priority
-			if expireAt > time.Now().UnixMilli() {
-				heap.Push(&h.expireQueue, item)
-				nextExpireCheck = expireAt
-				break
-			}
-			ch := item.Value
-			exp, ok := h.expires[ch]
-			if !ok {
-				continue
-			}
-			if exp <= expireAt {
-				delete(h.expires, ch)
-				if channel, ok := h.channels[ch]; ok && channel.stream != nil {
-					channel.stream.Clear()
-				}
-			} else {
-				heap.Push(&h.expireQueue, &priority.Item{Value: ch, Priority: exp})
-			}
-		}
-		h.nextExpireCheck = nextExpireCheck
-		h.Unlock()
-		timer.Reset(time.Second)
+	h.Lock()
+	defer h.Unlock()
+	now := time.Now().UnixMilli()
+	if h.expireQueue.NextCheck() == 0 || h.expireQueue.NextCheck() > now {
+		return
 	}
+	h.expireQueue.Due(now, func(ch string) bool {
+		if channel, ok := h.channels[ch]; ok && channel.stream != nil {
+			channel.stream.Clear()
+		}
+		return true
+	})
+	h.expireQueue.Compact()
 }
 
 func (h *mapHub) removeChannels() {
-	var nextRemoveCheck int64
-	timer := time.NewTimer(time.Second)
-	defer timer.Stop()
-	for {
-		select {
-		case <-timer.C:
-		case <-h.closeCh:
-			return
-		}
-		h.Lock()
-		if h.nextRemoveCheck == 0 || h.nextRemoveCheck > time.Now().UnixMilli() {
-			h.Unlock()
-			timer.Reset(time.Second)
-			continue
-		}
-		nextRemoveCheck = 0
-		for h.removeQueue.Len() > 0 {
-			item := heap.Pop(&h.removeQueue).(*priority.Item)
-			expireAt := item.Priority
-			if expireAt > time.Now().UnixMilli() {
-				heap.Push(&h.removeQueue, item)
-				nextRemoveCheck = expireAt
-				break
-			}
-			ch := item.Value
-			exp, ok := h.removes[ch]
-			if !ok {
-				continue
-			}
-			if exp <= expireAt {
-				delete(h.removes, ch)
-				delete(h.channels, ch)
-			} else {
-				heap.Push(&h.removeQueue, &priority.Item{Value: ch, Priority: exp})
-			}
-		}
-		h.nextRemoveCheck = nextRemoveCheck
-		h.Unlock()
-		timer.Reset(time.Second)
+	h.Lock()
+	defer h.Unlock()
+	now := time.Now().UnixMilli()
+	if h.removeQueue.NextCheck() == 0 || h.removeQueue.NextCheck() > now {
+		return
 	}
+	h.removeQueue.Due(now, func(ch string) bool {
+		delete(h.channels, ch)
+		return true
+	})
+	h.removeQueue.Compact()
 }
 
 // expiredKeyEvent holds a Phase 1 snapshot of an expired key candidate. Phase 2
@@ -544,21 +449,10 @@ type expiredKeyEvent struct {
 // When a key expires, it removes it from the state, updates aggregation counts,
 // and publishes a removal event.
 func (h *mapHub) expireKeys() {
-	var nextKeyExpireCheck int64
-	timer := time.NewTimer(time.Second)
-	defer timer.Stop()
-	for {
-		select {
-		case <-timer.C:
-		case <-h.closeCh:
-			return
-		}
-		h.expireKeysIteration(&nextKeyExpireCheck)
-		timer.Reset(time.Second)
-	}
+	h.expireKeysIteration()
 }
 
-func (h *mapHub) expireKeysIteration(nextKeyExpireCheck *int64) {
+func (h *mapHub) expireKeysIteration() {
 	// Phase 1: Under hub lock — collect expired key candidates only. State is NOT
 	// mutated here. Mutating state in Phase 1 without holding pubLock(ch) would
 	// expose subscribers to an inconsistent ReadState→ReadStream window where the
@@ -572,68 +466,48 @@ func (h *mapHub) expireKeysIteration(nextKeyExpireCheck *int64) {
 	var oldestExpireAt int64 // Track oldest expired timestamp for lag metric.
 
 	h.Lock()
-	if h.nextKeyExpireCheck == 0 || h.nextKeyExpireCheck > time.Now().UnixMilli() {
+	now := time.Now().UnixMilli()
+	if h.keyExpireQueue.NextCheck() == 0 || h.keyExpireQueue.NextCheck() > now {
 		h.Unlock()
 		return
 	}
-	*nextKeyExpireCheck = 0
-	now := time.Now().UnixMilli()
 	eventHandler = h.eventHandler
 
-	for h.keyExpireQueue.Len() > 0 {
-		item := heap.Pop(&h.keyExpireQueue).(*priority.Item)
-		expireAt := item.Priority
-		if expireAt > now {
-			heap.Push(&h.keyExpireQueue, item)
-			*nextKeyExpireCheck = expireAt
-			break
-		}
-
-		chKey := item.Value // format: "channel\x00key"
-		storedExpireAt, ok := h.keyExpires[chKey]
-		if !ok {
-			continue
-		}
-
-		// Check if expiration time was updated (key was refreshed)
-		if storedExpireAt > expireAt {
-			// Re-queue with updated expiration
-			heap.Push(&h.keyExpireQueue, &priority.Item{Value: chKey, Priority: storedExpireAt})
-			continue
-		}
-
-		// Parse channel and key from combined string
+	// A non-destructive snapshot: candidates keep their heap entry until Phase 2
+	// consumes them, so the two phases don't have to pop and re-push every key.
+	for _, chKey := range h.keyExpireQueue.DueKeys(now, nil) {
 		ch, key := h.parseChKey(chKey)
 		if ch == "" || key == "" {
-			delete(h.keyExpires, chKey)
+			h.keyExpireQueue.Cancel(chKey)
 			continue
 		}
 
 		channel, ok := h.channels[ch]
 		if !ok {
-			delete(h.keyExpires, chKey)
+			h.keyExpireQueue.Cancel(chKey)
 			continue
 		}
 
 		entry, ok := channel.state[key]
 		if !ok {
-			delete(h.keyExpires, chKey)
+			h.keyExpireQueue.Cancel(chKey)
 			continue
 		}
 
-		// Verify entry's expiration matches (wasn't refreshed)
-		if entry.ExpireAt != expireAt {
-			if entry.ExpireAt > now { // now is UnixMilli
-				// Entry was refreshed, re-queue
-				h.keyExpires[chKey] = entry.ExpireAt
-				heap.Push(&h.keyExpireQueue, &priority.Item{Value: chKey, Priority: entry.ExpireAt})
+		deadline, _ := h.keyExpireQueue.Deadline(chKey)
+		// Verify the entry's expiration still matches the deadline that
+		// fired: a refresh between the heap push and this pass moved it.
+		if entry.ExpireAt != deadline {
+			if entry.ExpireAt > now {
+				// Entry was refreshed, re-arm at the later deadline.
+				h.keyExpireQueue.Schedule(chKey, entry.ExpireAt)
 			}
 			continue
 		}
 
 		// Track the oldest expired timestamp for the lag metric.
-		if oldestExpireAt == 0 || expireAt < oldestExpireAt {
-			oldestExpireAt = expireAt
+		if oldestExpireAt == 0 || deadline < oldestExpireAt {
+			oldestExpireAt = deadline
 		}
 
 		var streamSize int
@@ -646,29 +520,12 @@ func (h *mapHub) expireKeysIteration(nextKeyExpireCheck *int64) {
 		expiredEvents = append(expiredEvents, expiredKeyEvent{
 			channel:    ch,
 			key:        key,
-			expireAt:   expireAt,
+			expireAt:   deadline,
 			tags:       entry.Publication.Tags,
 			streamSize: streamSize,
 		})
 	}
-	// Compact heap when stale entries exceed 2x live entries.
-	// Stale entries accumulate from TTL refreshes that push new items without
-	// removing old ones. Periodic compaction rebuilds the queue from h.keyExpires,
-	// the source of truth for per-key deadlines. This is correct because every
-	// key insertion/refresh updates h.keyExpires with the latest deadline, and
-	// every key removal deletes from h.keyExpires. The queue may contain outdated
-	// entries (old deadlines for refreshed keys), but they are harmlessly skipped
-	// at pop time when the deadline doesn't match h.keyExpires.
-	if h.keyExpireQueue.Len() > 2*len(h.keyExpires)+100 {
-		h.keyExpireQueue = priority.MakeQueue()
-		for chKey, exp := range h.keyExpires {
-			heap.Push(&h.keyExpireQueue, &priority.Item{Value: chKey, Priority: exp})
-		}
-		if h.keyExpireQueue.Len() > 0 {
-			*nextKeyExpireCheck = h.keyExpireQueue[0].Priority
-		}
-	}
-	h.nextKeyExpireCheck = *nextKeyExpireCheck
+	h.keyExpireQueue.Compact()
 	h.Unlock()
 
 	// Report cleanup lag metric outside the lock.
@@ -712,7 +569,7 @@ func (h *mapHub) expireKeysIteration(nextKeyExpireCheck *int64) {
 			if exists && entry.ExpireAt == event.expireAt {
 				// Still expired with the same deadline — delete state and stream-append atomically.
 				delete(channel.state, event.key)
-				delete(h.keyExpires, chKey)
+				h.keyExpireQueue.Cancel(chKey)
 				keysRemoved++
 				channel.sortedKeysDirty = true
 				if channel.ordered {
@@ -730,11 +587,10 @@ func (h *mapHub) expireKeysIteration(nextKeyExpireCheck *int64) {
 				dispatch = eventHandler != nil
 			} else if exists && entry.ExpireAt > now {
 				// Entry was refreshed between Phase 1 and Phase 2 — re-queue.
-				h.keyExpires[chKey] = entry.ExpireAt
-				heap.Push(&h.keyExpireQueue, &priority.Item{Value: chKey, Priority: entry.ExpireAt})
-				if h.nextKeyExpireCheck == 0 || entry.ExpireAt < h.nextKeyExpireCheck {
-					h.nextKeyExpireCheck = entry.ExpireAt
-				}
+				h.keyExpireQueue.Schedule(chKey, entry.ExpireAt)
+			} else if !exists {
+				// Removed through another path (Remove/Clear) meanwhile.
+				h.keyExpireQueue.Cancel(chKey)
 			}
 		}
 		h.Unlock()
@@ -827,25 +683,14 @@ func (h *mapHub) add(ch string, key string, statePub *Publication, streamPub *Pu
 			if opts.RefreshTTLOnSuppress && chOpts.KeyTTL > 0 {
 				expireAt := time.Now().UnixMilli() + chOpts.KeyTTL.Milliseconds()
 				existingEntry.ExpireAt = expireAt
-				// Update TTL tracking
-				chKey := h.makeChKey(ch, key)
-				heap.Push(&h.keyExpireQueue, &priority.Item{Value: chKey, Priority: expireAt})
-				h.keyExpires[chKey] = expireAt
-				if h.nextKeyExpireCheck == 0 || h.nextKeyExpireCheck > expireAt {
-					h.nextKeyExpireCheck = expireAt
-				}
+				// Update TTL tracking. Schedule queues the earlier deadline
+				// too, so a shortened KeyTTL takes effect immediately.
+				h.keyExpireQueue.Schedule(h.makeChKey(ch, key), expireAt)
 				// Keepalive must extend MetaTTL too — without this the channel
 				// can be garbage-collected by removeChannels even while keys are
 				// being refreshed, forcing an epoch reset on the next publish.
 				if chOpts.MetaTTL > 0 {
-					removeAt := time.Now().UnixMilli() + chOpts.MetaTTL.Milliseconds()
-					if _, ok := h.removes[ch]; !ok {
-						heap.Push(&h.removeQueue, &priority.Item{Value: ch, Priority: removeAt})
-					}
-					h.removes[ch] = removeAt
-					if h.nextRemoveCheck == 0 || h.nextRemoveCheck > removeAt {
-						h.nextRemoveCheck = removeAt
-					}
+					h.removeQueue.Schedule(ch, time.Now().UnixMilli()+chOpts.MetaTTL.Milliseconds())
 				}
 			}
 			var pos StreamPosition
@@ -888,27 +733,16 @@ func (h *mapHub) add(ch string, key string, statePub *Publication, streamPub *Pu
 
 	// Handle stream
 	if chOpts.Mode.HasStream() {
-		expireAt := time.Now().UnixMilli() + chOpts.StreamTTL.Milliseconds()
-		if _, ok := h.expires[ch]; !ok {
-			heap.Push(&h.expireQueue, &priority.Item{Value: ch, Priority: expireAt})
-		}
-		h.expires[ch] = expireAt
-		if h.nextExpireCheck == 0 || h.nextExpireCheck > expireAt {
-			h.nextExpireCheck = expireAt
-		}
+		// StreamTTL: clear the channel's stream at the deadline while keeping
+		// its position. Re-scheduling with a shorter TTL queues the earlier
+		// deadline too, so the new retention period takes effect at once.
+		h.expireQueue.Schedule(ch, time.Now().UnixMilli()+chOpts.StreamTTL.Milliseconds())
 
 		if chOpts.MetaTTL > 0 {
-			removeAt := time.Now().UnixMilli() + chOpts.MetaTTL.Milliseconds()
-			if _, ok := h.removes[ch]; !ok {
-				heap.Push(&h.removeQueue, &priority.Item{Value: ch, Priority: removeAt})
-			}
-			h.removes[ch] = removeAt
-			if h.nextRemoveCheck == 0 || h.nextRemoveCheck > removeAt {
-				h.nextRemoveCheck = removeAt
-			}
+			h.removeQueue.Schedule(ch, time.Now().UnixMilli()+chOpts.MetaTTL.Milliseconds())
 		} else if h.initialFor(chOpts) > 0 {
 			// A permanent map made short-lived while empty is permanent again.
-			delete(h.removes, ch)
+			h.removeQueue.Cancel(ch)
 		}
 
 		offset, _ := channel.stream.Add(streamPub, chOpts.StreamSize, 0, "")
@@ -969,19 +803,15 @@ func (h *mapHub) add(ch string, key string, statePub *Publication, streamPub *Pu
 		// Handle key TTL expiration tracking
 		if chOpts.KeyTTL > 0 {
 			chKey := h.makeChKey(ch, key)
-			// Always push new heap entry. When a key is refreshed, the old heap entry
-			// becomes stale and will be discarded in expireKeysIteration (which checks
-			// storedExpireAt > poppedExpireAt). Pushing unconditionally ensures the heap
-			// has an entry with the correct (latest) expiration time.
-			heap.Push(&h.keyExpireQueue, &priority.Item{Value: chKey, Priority: expireAt})
-			h.keyExpires[chKey] = expireAt
-			if h.nextKeyExpireCheck == 0 || h.nextKeyExpireCheck > expireAt {
-				h.nextKeyExpireCheck = expireAt
-			}
+			// Schedule replaces the key's deadline: a shorter KeyTTL fires
+			// at the earlier time, while a stale heap entry of a refresh is
+			// skipped when it pops.
+			h.keyExpireQueue.Schedule(chKey, expireAt)
 		} else {
-			// The key no longer expires (KeyTTL was turned off): drop the deadline
-			// of a previous publish, its heap entry is skipped when popped.
-			delete(h.keyExpires, h.makeChKey(ch, key))
+			// The key no longer expires (KeyTTL was turned off): drop the
+			// deadline of a previous publish, its heap entry is skipped
+			// when popped.
+			h.keyExpireQueue.Cancel(h.makeChKey(ch, key))
 		}
 	}
 
@@ -1054,7 +884,7 @@ func (h *mapHub) remove(ch string, key string, chOpts MapChannelOptions, opts Ma
 
 	// Clean up key expiration tracking
 	chKey := h.makeChKey(ch, key)
-	delete(h.keyExpires, chKey)
+	h.keyExpireQueue.Cancel(chKey)
 
 	if opts.Tags != nil {
 		removeTags = opts.Tags
@@ -1072,28 +902,14 @@ func (h *mapHub) remove(ch string, key string, chOpts MapChannelOptions, opts Ma
 
 	// Add to stream if converging mode
 	if chOpts.Mode.HasStream() {
-		expireAt := time.Now().UnixMilli() + chOpts.StreamTTL.Milliseconds()
-		if _, ok := h.expires[ch]; !ok {
-			heap.Push(&h.expireQueue, &priority.Item{Value: ch, Priority: expireAt})
-		}
-		h.expires[ch] = expireAt
-		if h.nextExpireCheck == 0 || h.nextExpireCheck > expireAt {
-			h.nextExpireCheck = expireAt
-		}
+		h.expireQueue.Schedule(ch, time.Now().UnixMilli()+chOpts.StreamTTL.Milliseconds())
 
 		// Refresh MetaTTL so the channel isn't garbage-collected while active.
 		if chOpts.MetaTTL > 0 {
-			removeAt := time.Now().UnixMilli() + chOpts.MetaTTL.Milliseconds()
-			if _, ok := h.removes[ch]; !ok {
-				heap.Push(&h.removeQueue, &priority.Item{Value: ch, Priority: removeAt})
-			}
-			h.removes[ch] = removeAt
-			if h.nextRemoveCheck == 0 || h.nextRemoveCheck > removeAt {
-				h.nextRemoveCheck = removeAt
-			}
+			h.removeQueue.Schedule(ch, time.Now().UnixMilli()+chOpts.MetaTTL.Milliseconds())
 		} else if h.initialFor(chOpts) > 0 {
 			// A permanent map made short-lived while empty is permanent again.
-			delete(h.removes, ch)
+			h.removeQueue.Cancel(ch)
 		}
 
 		offset, _ := channel.stream.Add(removePub, chOpts.StreamSize, 0, "")
@@ -1123,14 +939,13 @@ func (h *mapHub) clear(ch string) {
 
 	// Clean up key expiration tracking for all keys in the channel.
 	for key := range channel.state {
-		chKey := h.makeChKey(ch, key)
-		delete(h.keyExpires, chKey)
+		h.keyExpireQueue.Cancel(h.makeChKey(ch, key))
 	}
 
-	// Remove channel and associated tracking entries.
+	// Remove channel and its stream/meta schedules.
+	h.expireQueue.Cancel(ch)
+	h.removeQueue.Cancel(ch)
 	delete(h.channels, ch)
-	delete(h.expires, ch)
-	delete(h.removes, ch)
 }
 
 func (h *mapHub) getStream(ch string, opts MapReadStreamOptions) (MapStreamResult, error) {
@@ -1494,17 +1309,12 @@ func (h *mapHub) updateReadMetaTTL(ch string, metaTTL, initial time.Duration) {
 		metaTTL = emptyMetaTTL(metaTTL, initial)
 	}
 	if metaTTL > 0 {
-		scheduleRemove(&h.removeQueue, h.removes, &h.nextRemoveCheck, ch, time.Now().UnixMilli()+metaTTL.Milliseconds())
+		// Schedule queues an earlier meta deadline too: a shorter TTL a read
+		// brings takes effect immediately.
+		h.removeQueue.Schedule(ch, time.Now().UnixMilli()+metaTTL.Milliseconds())
 	}
 }
 
 func (h *mapHub) updateMetaTTL(ch string, metaTTL time.Duration) {
-	removeAt := time.Now().UnixMilli() + metaTTL.Milliseconds()
-	if _, ok := h.removes[ch]; !ok {
-		heap.Push(&h.removeQueue, &priority.Item{Value: ch, Priority: removeAt})
-	}
-	h.removes[ch] = removeAt
-	if h.nextRemoveCheck == 0 || h.nextRemoveCheck > removeAt {
-		h.nextRemoveCheck = removeAt
-	}
+	h.removeQueue.Schedule(ch, time.Now().UnixMilli()+metaTTL.Milliseconds())
 }

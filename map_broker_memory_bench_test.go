@@ -517,8 +517,7 @@ func BenchmarkMemoryMapBroker_Cleanup(b *testing.B) {
 					time.Sleep(2 * time.Millisecond)
 					b.StartTimer()
 
-					var check int64
-					broker.mapHub.expireKeysIteration(&check)
+					broker.mapHub.expireKeysIteration()
 				}
 			})
 		}

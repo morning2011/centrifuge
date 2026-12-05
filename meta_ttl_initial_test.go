@@ -15,7 +15,7 @@ func streamRemoveIn(h *historyHub, ch string) (int64, bool) {
 	s := h.shard(ch)
 	s.RLock()
 	defer s.RUnlock()
-	at, ok := s.removes[ch]
+	at, ok := s.removeQueue.Deadline(ch)
 	return at - time.Now().Unix(), ok
 }
 
@@ -99,7 +99,7 @@ func newInitialMetaTTLMapBroker(t *testing.T, initial time.Duration, opts MapCha
 func mapRemoveIn(e *MemoryMapBroker, ch string) (int64, bool) {
 	e.mapHub.RLock()
 	defer e.mapHub.RUnlock()
-	at, ok := e.mapHub.removes[ch]
+	at, ok := e.mapHub.removeQueue.Deadline(ch)
 	return at - time.Now().UnixMilli(), ok
 }
 

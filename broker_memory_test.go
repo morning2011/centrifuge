@@ -162,7 +162,7 @@ func TestMemoryBrokerResultCacheHeapCompaction(t *testing.T) {
 	require.Eventually(t, func() bool {
 		e.resultCacheMu.Lock()
 		defer e.resultCacheMu.Unlock()
-		return e.resultExpireQueue.Len() <= len(e.resultCache)
+		return e.resultExpireQueue.HeapLen() <= len(e.resultCache)
 	}, 10*time.Second, 50*time.Millisecond, "heap should be compacted to map size")
 }
 
@@ -341,7 +341,7 @@ func (h *historyHub) testStreamGetAll(ch string) ([]memstream.Item, uint64, erro
 func (h *historyHub) testRemoveScheduled() bool {
 	for _, s := range h.shards {
 		s.RLock()
-		scheduled := s.nextRemoveCheck != 0
+		scheduled := s.removeQueue.Len() != 0
 		s.RUnlock()
 		if scheduled {
 			return true
@@ -497,6 +497,79 @@ func TestMemoryHistoryHubMetaTTLPerChannel(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return h.testNumStreams() == 0 && !h.testRemoveScheduled()
 	}, 10*time.Second, 50*time.Millisecond, "history streams should be cleaned up by the periodic task after TTL")
+}
+
+// TestMemoryHistoryHubShortenedHistoryTTLHonored is the core regression: once
+// a channel's HistoryTTL is shortened, its stream publications are cleared at
+// the new earlier deadline — they must not remain readable until the original,
+// longer deadline that was queued first.
+func TestMemoryHistoryHubShortenedHistoryTTLHonored(t *testing.T) {
+	t.Parallel()
+	h := newHistoryHub(0, make(chan struct{}))
+	ch := "channel"
+	pub := newTestPublication()
+
+	// First publish with a long retention.
+	_, _, _, err := h.add(ch, pub, PublishOptions{HistorySize: 10, HistoryTTL: time.Hour})
+	require.NoError(t, err)
+	s := h.shard(ch)
+	longDeadline, ok := s.expireQueue.Deadline(ch)
+	require.True(t, ok)
+
+	// Re-publish with a much shorter retention: the deadline must move earlier.
+	_, _, _, err = h.add(ch, pub, PublishOptions{HistorySize: 10, HistoryTTL: time.Second})
+	require.NoError(t, err)
+	shortDeadline, ok := s.expireQueue.Deadline(ch)
+	require.True(t, ok)
+	require.Less(t, shortDeadline, longDeadline)
+	require.Equal(t, shortDeadline, s.expireQueue.NextCheck(), "the earlier deadline wakes the cleanup loop")
+
+	// Publications are still present before the short TTL elapses.
+	items, top, err := h.testStreamGetAll(ch)
+	require.NoError(t, err)
+	require.NotEmpty(t, items)
+	require.NotZero(t, top)
+
+	// Wait until the shortened deadline is actually due, then a cleanup pass
+	// must clear the stream even though the original hour-long deadline never
+	// fired.
+	require.Eventually(t, func() bool {
+		return time.Now().Unix() >= shortDeadline
+	}, 3*time.Second, 20*time.Millisecond)
+	s.expireStreams()
+	items, top, err = h.testStreamGetAll(ch)
+	require.NoError(t, err)
+	require.Empty(t, items, "stream cleared at the shortened TTL")
+	require.NotZero(t, top, "the stream position (epoch/top) is kept")
+}
+
+// TestMemoryHistoryHubExtendedHistoryTTLKeepsHistory covers the other
+// direction: lengthening HistoryTTL must not make publications expire earlier
+// than the new deadline.
+func TestMemoryHistoryHubExtendedHistoryTTLKeepsHistory(t *testing.T) {
+	t.Parallel()
+	h := newHistoryHub(0, make(chan struct{}))
+	ch := "channel"
+	pub := newTestPublication()
+
+	_, _, _, err := h.add(ch, pub, PublishOptions{HistorySize: 10, HistoryTTL: time.Second})
+	require.NoError(t, err)
+	_, _, _, err = h.add(ch, pub, PublishOptions{HistorySize: 10, HistoryTTL: time.Hour})
+	require.NoError(t, err)
+
+	s := h.shard(ch)
+	deadline, ok := s.expireQueue.Deadline(ch)
+	require.True(t, ok)
+	require.Greater(t, deadline-time.Now().Unix(), int64(3000), "deadline follows the longer TTL")
+
+	// Wait past the old one-second deadline but well before the new hour-long
+	// one, then a pass must keep the publications: the entry that pops is stale
+	// against the extended deadline, so nothing is cleared.
+	time.Sleep(1200 * time.Millisecond)
+	s.expireStreams()
+	items, _, err := h.testStreamGetAll(ch)
+	require.NoError(t, err)
+	require.Len(t, items, 2, "publications survive the superseded short deadline")
 }
 
 func TestMemoryBrokerRecover(t *testing.T) {

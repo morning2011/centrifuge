@@ -1002,8 +1002,7 @@ func TestMemoryMapBroker_CleanupPreservesTags(t *testing.T) {
 
 	// Wait for expiry + trigger cleanup.
 	time.Sleep(100 * time.Millisecond)
-	var nextCheck int64
-	broker.mapHub.expireKeysIteration(&nextCheck)
+	broker.mapHub.expireKeysIteration()
 
 	// Read stream — removal should have original tags.
 	streamResult, err := broker.ReadStream(ctx, channel, MapReadStreamOptions{
@@ -1019,6 +1018,86 @@ func TestMemoryMapBroker_CleanupPreservesTags(t *testing.T) {
 	require.NotNil(t, removal)
 	require.Equal(t, "key1", removal.Key)
 	require.Equal(t, map[string]string{"role": "admin"}, removal.Tags)
+}
+
+// TestMemoryMapBroker_ShortenedKeyTTLExpiresKey verifies that shortening
+// KeyTTL at runtime makes a key expire at the new earlier deadline, and that
+// the expiry still goes through the two-phase lifecycle: a removal publication
+// reaches the stream and the key leaves the state.
+func TestMemoryMapBroker_ShortenedKeyTTLExpiresKey(t *testing.T) {
+	t.Parallel()
+	keyTTL := time.Hour
+	node, _ := New(Config{})
+	node.config.Map.GetMapChannelOptions = func(channel string) MapChannelOptions {
+		return MapChannelOptions{
+			Mode:       MapModeRecoverable,
+			StreamSize: 100,
+			StreamTTL:  time.Hour,
+			KeyTTL:     keyTTL,
+		}
+	}
+	var removedKeys []string
+	var mu sync.Mutex
+	handler := &testBrokerEventHandler{
+		HandlePublicationFunc: func(ch string, pub *Publication, sp StreamPosition, useDelta bool, prevPub *Publication) error {
+			if pub.Removed {
+				mu.Lock()
+				removedKeys = append(removedKeys, pub.Key)
+				mu.Unlock()
+			}
+			return nil
+		},
+	}
+	broker, err := NewMemoryMapBroker(node, MemoryMapBrokerConfig{})
+	require.NoError(t, err)
+	require.NoError(t, broker.RegisterEventHandler(handler))
+	addCleanup(t, func() { _ = broker.Close(context.Background()) })
+	addCleanup(t, func() { _ = node.Shutdown(context.Background()) })
+
+	ctx := context.Background()
+	ch := "test_shortened_key_ttl"
+	_, err = broker.Publish(ctx, ch, "k", MapPublishOptions{Data: []byte("v1")})
+	require.NoError(t, err)
+	hub := broker.mapHub
+	longDeadline, ok := hub.keyExpireQueue.Deadline(hub.makeChKey(ch, "k"))
+	require.True(t, ok)
+
+	// Overwrite the key with a short KeyTTL in effect.
+	keyTTL = 200 * time.Millisecond
+	_, err = broker.Publish(ctx, ch, "k", MapPublishOptions{Data: []byte("v2")})
+	require.NoError(t, err)
+	shortDeadline, ok := hub.keyExpireQueue.Deadline(hub.makeChKey(ch, "k"))
+	require.True(t, ok)
+	require.Less(t, shortDeadline, longDeadline)
+	require.Equal(t, shortDeadline, hub.keyExpireQueue.NextCheck())
+
+	// Before the short deadline the key is present and no removal happened.
+	stateRes, err := broker.ReadState(ctx, ch, MapReadStateOptions{Limit: 100})
+	require.NoError(t, err)
+	require.Len(t, stateRes.Publications, 1)
+
+	require.Eventually(t, func() bool {
+		return time.Now().UnixMilli() >= shortDeadline
+	}, 3*time.Second, 20*time.Millisecond)
+	hub.expireKeysIteration()
+
+	// The key left the state.
+	require.Eventually(t, func() bool {
+		res, err := broker.ReadState(ctx, ch, MapReadStateOptions{Limit: 100})
+		return err == nil && len(res.Publications) == 0
+	}, 3*time.Second, 20*time.Millisecond)
+
+	// Its removal publication reached the stream (the expiry lifecycle is
+	// intact, just driven by the shortened deadline).
+	streamRes, err := broker.ReadStream(ctx, ch, MapReadStreamOptions{Filter: StreamFilter{Limit: -1}})
+	require.NoError(t, err)
+	var sawRemoval bool
+	for _, pub := range streamRes.Publications {
+		if pub.Removed && pub.Key == "k" {
+			sawRemoval = true
+		}
+	}
+	require.True(t, sawRemoval, "shortened KeyTTL still emits a removal on the stream")
 }
 
 // TestMemoryMapBroker_KeyModeIfNew tests KeyModeIfNew - only write if key doesn't exist.
@@ -3296,21 +3375,75 @@ func TestMemoryMapBroker_KeyTTLDisabled(t *testing.T) {
 	require.NoError(t, err)
 
 	broker.mapHub.Lock()
-	require.Empty(t, broker.mapHub.keyExpires)
+	require.Zero(t, broker.mapHub.keyExpireQueue.Len())
 	broker.mapHub.Unlock()
 
 	// Run expiration passes until the first publish's deadline is popped.
 	require.Eventually(t, func() bool {
-		var next int64
-		broker.mapHub.expireKeysIteration(&next)
+		broker.mapHub.expireKeysIteration()
 		broker.mapHub.Lock()
 		defer broker.mapHub.Unlock()
-		return broker.mapHub.keyExpireQueue.Len() == 0
+		return broker.mapHub.keyExpireQueue.HeapLen() == 0
 	}, 5*time.Second, time.Millisecond)
 
 	stateRes, err := broker.ReadState(ctx, ch, MapReadStateOptions{Limit: 100})
 	require.NoError(t, err)
 	require.Len(t, stateRes.Publications, 1)
+}
+
+// TestMemoryMapBroker_ShortenedStreamTTLHonored is the keyed-channel
+// counterpart of the history regression: once StreamTTL is shortened at
+// runtime, the stream is cleared at the new earlier deadline instead of
+// surviving until the original longer one that was queued first. The keyed
+// state (governed by its own KeyTTL) is untouched.
+func TestMemoryMapBroker_ShortenedStreamTTLHonored(t *testing.T) {
+	t.Parallel()
+	streamTTL := time.Hour
+	node, _ := New(Config{})
+	node.config.Map.GetMapChannelOptions = func(channel string) MapChannelOptions {
+		return MapChannelOptions{
+			Mode:       MapModeRecoverable,
+			StreamSize: 100,
+			StreamTTL:  streamTTL,
+			KeyTTL:     time.Hour,
+		}
+	}
+	broker := newTestMemoryMapBroker(t, node)
+	ctx := context.Background()
+	ch := "test_shortened_stream_ttl"
+
+	_, err := broker.Publish(ctx, ch, "k1", MapPublishOptions{Data: []byte("v1")})
+	require.NoError(t, err)
+	hub := broker.mapHub
+	longDeadline, ok := hub.expireQueue.Deadline(ch)
+	require.True(t, ok)
+
+	// Shorten the retention at runtime and publish again.
+	streamTTL = time.Second
+	_, err = broker.Publish(ctx, ch, "k2", MapPublishOptions{Data: []byte("v2")})
+	require.NoError(t, err)
+	shortDeadline, ok := hub.expireQueue.Deadline(ch)
+	require.True(t, ok)
+	require.Less(t, shortDeadline, longDeadline)
+	require.Equal(t, shortDeadline, hub.expireQueue.NextCheck())
+
+	streamRes, err := broker.ReadStream(ctx, ch, MapReadStreamOptions{Filter: StreamFilter{Limit: -1}})
+	require.NoError(t, err)
+	require.Len(t, streamRes.Publications, 2)
+
+	// Wait until the shortened deadline is due, then a pass must clear the
+	// stream even though the original hour-long deadline never fired.
+	require.Eventually(t, func() bool {
+		return time.Now().UnixMilli() >= shortDeadline
+	}, 3*time.Second, 20*time.Millisecond)
+	hub.expireStreams()
+	streamRes, err = broker.ReadStream(ctx, ch, MapReadStreamOptions{Filter: StreamFilter{Limit: -1}})
+	require.NoError(t, err)
+	require.Empty(t, streamRes.Publications, "stream cleared at the shortened StreamTTL")
+
+	stateRes, err := broker.ReadState(ctx, ch, MapReadStateOptions{Limit: 100})
+	require.NoError(t, err)
+	require.Len(t, stateRes.Publications, 2, "keyed state is governed by KeyTTL, not StreamTTL")
 }
 
 // TestMemoryMapBroker_StreamTTLExpiration tests that stream entries are cleared after StreamTTL.
@@ -3477,7 +3610,7 @@ func TestMemoryMapBroker_ResultCacheHeapCompaction(t *testing.T) {
 		for _, chCache := range broker.resultCache {
 			total += len(chCache)
 		}
-		return broker.resultExpireQueue.Len() <= total
+		return broker.resultExpireQueue.HeapLen() <= total
 	}, 10*time.Second, 50*time.Millisecond, "heap should be compacted to map size")
 }
 
@@ -4242,8 +4375,9 @@ func TestMapBroker_Clear_NonExistentChannel(t *testing.T) {
 }
 
 // TestMapBroker_KeyModeIfNew_RefreshTTL_TimerSetters covers the
-// nextKeyExpireCheck and nextRemoveCheck update branches inside the
-// IfNew + RefreshTTLOnSuppress code path.
+// TestMapBroker_KeyModeIfNew_RefreshTTL_TimerSetters covers the key and meta
+// deadline updates inside the IfNew + RefreshTTLOnSuppress code path: the
+// refreshed deadlines must be the ones the queues report.
 func TestMapBroker_KeyModeIfNew_RefreshTTL_TimerSetters(t *testing.T) {
 	t.Parallel()
 	node, _ := New(Config{})
@@ -4265,16 +4399,13 @@ func TestMapBroker_KeyModeIfNew_RefreshTTL_TimerSetters(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	// Force next-check timestamps to be in the far future so the suppress
-	// path is the one that ratchets them down to the new earlier values.
 	broker.mapHub.Lock()
-	broker.mapHub.nextKeyExpireCheck = time.Now().Add(time.Hour).UnixMilli()
-	broker.mapHub.nextRemoveCheck = time.Now().Add(time.Hour).UnixMilli()
+	keyDeadlineBefore, _ := broker.mapHub.keyExpireQueue.Deadline("ch\x00k")
+	removeDeadlineBefore, _ := broker.mapHub.removeQueue.Deadline("ch")
 	broker.mapHub.Unlock()
 
 	// Second publish with IfNew → key already exists → suppressed. With
-	// RefreshTTLOnSuppress, the new earlier expireAt should ratchet down
-	// nextKeyExpireCheck and nextRemoveCheck.
+	// RefreshTTLOnSuppress the key and meta deadlines move forward.
 	res, err := broker.Publish(ctx, "ch", "k", MapPublishOptions{
 		Data:                 []byte(`{"v":2}`),
 		KeyMode:              KeyModeIfNew,
@@ -4283,11 +4414,25 @@ func TestMapBroker_KeyModeIfNew_RefreshTTL_TimerSetters(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, res.Suppressed)
 	require.Equal(t, SuppressReasonKeyExists, res.SuppressReason)
+
+	// The refreshed deadlines must be the configured TTLs out from "now":
+	// compare remaining time, not absolute deadlines, since both publishes can
+	// land in the same millisecond.
+	now := time.Now().UnixMilli()
+	broker.mapHub.RLock()
+	keyDeadlineAfter, keyOK := broker.mapHub.keyExpireQueue.Deadline("ch\x00k")
+	removeDeadlineAfter, removeOK := broker.mapHub.removeQueue.Deadline("ch")
+	broker.mapHub.RUnlock()
+	require.True(t, keyOK)
+	require.True(t, removeOK)
+	require.Greater(t, keyDeadlineAfter-now, int64(9*time.Minute/time.Millisecond), "key deadline refreshed")
+	require.Greater(t, removeDeadlineAfter-now, int64(19*time.Minute/time.Millisecond), "meta deadline refreshed")
+	require.GreaterOrEqual(t, keyDeadlineAfter, keyDeadlineBefore, "key deadline did not move backward")
+	require.GreaterOrEqual(t, removeDeadlineAfter, removeDeadlineBefore, "meta deadline did not move backward")
 }
 
-// TestMapBroker_Remove_RefreshesRemoveCheck covers the nextRemoveCheck update
-// branch in mapHub.remove (when MetaTTL is set and the new removeAt earlier
-// than current nextRemoveCheck).
+// TestMapBroker_Remove_RefreshesRemoveCheck covers the meta deadline update
+// in mapHub.remove (MetaTTL is set, the Remove path re-schedules the channel).
 func TestMapBroker_Remove_RefreshesRemoveCheck(t *testing.T) {
 	t.Parallel()
 	node, _ := New(Config{})
@@ -4306,23 +4451,25 @@ func TestMapBroker_Remove_RefreshesRemoveCheck(t *testing.T) {
 	_, err := broker.Publish(ctx, "ch", "k", MapPublishOptions{Data: []byte(`{"v":1}`)})
 	require.NoError(t, err)
 
-	// Force nextRemoveCheck way out so the Remove path ratchets it down.
+	// Park the meta deadline far in the future so the Remove path is the one
+	// re-scheduling it back to the configured MetaTTL.
 	broker.mapHub.Lock()
-	broker.mapHub.nextRemoveCheck = time.Now().Add(2 * time.Hour).UnixMilli()
+	broker.mapHub.removeQueue.Schedule("ch", time.Now().Add(2*time.Hour).UnixMilli())
 	broker.mapHub.Unlock()
 
 	_, err = broker.Remove(ctx, "ch", "k", MapRemoveOptions{})
 	require.NoError(t, err)
 
 	broker.mapHub.RLock()
-	updated := broker.mapHub.nextRemoveCheck
+	updated, ok := broker.mapHub.removeQueue.Deadline("ch")
 	broker.mapHub.RUnlock()
+	require.True(t, ok)
 	require.Less(t, updated, time.Now().Add(time.Hour).UnixMilli())
 }
 
 // TestMapBroker_ExpireKeysIteration_Refreshed covers the path in
-// expireKeysIteration where the popped queue entry is stale (storedExpireAt
-// has been pushed forward by a refresh).
+// expireKeysIteration where the popped queue entry is stale (the key's
+// deadline has been pushed forward by a refresh).
 func TestMapBroker_ExpireKeysIteration_Refreshed(t *testing.T) {
 	t.Parallel()
 	node, _ := New(Config{})
@@ -4340,8 +4487,8 @@ func TestMapBroker_ExpireKeysIteration_Refreshed(t *testing.T) {
 	_, err := broker.Publish(ctx, "ch", "k", MapPublishOptions{Data: []byte(`{"v":1}`)})
 	require.NoError(t, err)
 
-	// Refresh the key — pushes a new heap entry with later expireAt so the
-	// older popped entry will be stale.
+	// Refresh the key — its deadline moves later, leaving a stale heap entry
+	// for the earlier time.
 	time.Sleep(50 * time.Millisecond)
 	_, err = broker.Publish(ctx, "ch", "k", MapPublishOptions{
 		Data:                 []byte(`{"v":2}`),
@@ -4350,13 +4497,13 @@ func TestMapBroker_ExpireKeysIteration_Refreshed(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	// Force the iteration to run by setting nextKeyExpireCheck into the past.
-	broker.mapHub.Lock()
-	broker.mapHub.nextKeyExpireCheck = 1
-	broker.mapHub.Unlock()
+	// The pass runs without expiring the refreshed key: its deadline is still
+	// in the future and the key remains in state.
+	broker.mapHub.expireKeysIteration()
 
-	var nextCheck int64
-	broker.mapHub.expireKeysIteration(&nextCheck)
+	stateRes, err := broker.ReadState(ctx, "ch", MapReadStateOptions{Limit: 100})
+	require.NoError(t, err)
+	require.Len(t, stateRes.Publications, 1, "refreshed key must survive the expiry pass")
 }
 
 // TestMapBroker_GetStream_NoChannel covers the path in getStream where the

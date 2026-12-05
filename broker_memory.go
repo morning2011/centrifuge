@@ -1,14 +1,13 @@
 package centrifuge
 
 import (
-	"container/heap"
 	"context"
 	"fmt"
 	"sync"
 	"time"
 
+	"github.com/centrifugal/centrifuge/internal/expiry"
 	"github.com/centrifugal/centrifuge/internal/memstream"
-	"github.com/centrifugal/centrifuge/internal/priority"
 )
 
 // MemoryBroker is builtin default Broker which allows running Centrifuge-based
@@ -35,8 +34,9 @@ type MemoryBroker struct {
 	closeOnce sync.Once
 	closeCh   chan struct{}
 
-	nextExpireCheck   int64
-	resultExpireQueue priority.Queue
+	// resultExpireQueue schedules the expiry of idempotent publish results,
+	// deadlines in Unix milliseconds.
+	resultExpireQueue *expiry.Queue
 	resultCache       map[string]resultCacheEntry
 	resultCacheMu     sync.RWMutex
 }
@@ -58,11 +58,12 @@ func NewMemoryBroker(n *Node, _ MemoryBrokerConfig) (*MemoryBroker, error) {
 	}
 	closeCh := make(chan struct{})
 	b := &MemoryBroker{
-		node:        n,
-		historyHub:  newHistoryHub(n.config.HistoryMetaTTL, closeCh),
-		pubLocks:    pubLocks,
-		closeCh:     closeCh,
-		resultCache: make(map[string]resultCacheEntry),
+		node:              n,
+		historyHub:        newHistoryHub(n.config.HistoryMetaTTL, closeCh),
+		pubLocks:          pubLocks,
+		closeCh:           closeCh,
+		resultCache:       make(map[string]resultCacheEntry),
+		resultExpireQueue: expiry.New(),
 	}
 	b.historyHub.setInitialMetaTTL(n.config.HistoryMetaTTLInitial)
 	return b, nil
@@ -164,59 +165,29 @@ func (b *MemoryBroker) saveResultToCache(ch string, key string, sp StreamPositio
 	cacheKey := ch + "_" + key
 	expireAt := time.Now().UnixMilli() + resultExpireSeconds*1000
 	b.resultCache[cacheKey] = resultCacheEntry{Position: sp, ExpireAt: expireAt}
-	heap.Push(&b.resultExpireQueue, &priority.Item{Value: cacheKey, Priority: expireAt})
-	if b.nextExpireCheck == 0 || b.nextExpireCheck > expireAt {
-		b.nextExpireCheck = expireAt
-	}
+	b.resultExpireQueue.Schedule(cacheKey, expireAt)
 }
 
 func (b *MemoryBroker) expireResultCache() {
-	tm := time.NewTimer(time.Second)
-	defer tm.Stop()
-	var nextExpireCheck int64
-	for {
-		select {
-		case <-tm.C:
-		case <-b.closeCh:
+	expiry.Every(time.Second, b.closeCh, func() {
+		b.resultCacheMu.Lock()
+		defer b.resultCacheMu.Unlock()
+		now := time.Now().UnixMilli()
+		if b.resultExpireQueue.NextCheck() == 0 || b.resultExpireQueue.NextCheck() > now {
 			return
 		}
-		b.resultCacheMu.Lock()
-		now := time.Now().UnixMilli()
-		if b.nextExpireCheck == 0 || b.nextExpireCheck > now {
-			b.resultCacheMu.Unlock()
-			tm.Reset(time.Second)
-			continue
-		}
-		nextExpireCheck = 0
-		for b.resultExpireQueue.Len() > 0 {
-			item := heap.Pop(&b.resultExpireQueue).(*priority.Item)
-			expireAt := item.Priority
-			if expireAt > now {
-				heap.Push(&b.resultExpireQueue, item)
-				nextExpireCheck = expireAt
-				break
-			}
-			cacheKey := item.Value
+		b.resultExpireQueue.Due(now, func(cacheKey string) bool {
 			if entry, ok := b.resultCache[cacheKey]; ok && entry.ExpireAt <= now {
 				delete(b.resultCache, cacheKey)
+				return true
 			}
-		}
-		// Compact heap when stale entries accumulate from repeated publishes
-		// with the same idempotency key — each call pushes a new heap item
-		// without removing the old one.
-		if b.resultExpireQueue.Len() > 2*len(b.resultCache)+100 {
-			b.resultExpireQueue = priority.MakeQueue()
-			for k, entry := range b.resultCache {
-				heap.Push(&b.resultExpireQueue, &priority.Item{Value: k, Priority: entry.ExpireAt})
-			}
-			if b.resultExpireQueue.Len() > 0 {
-				nextExpireCheck = b.resultExpireQueue[0].Priority
-			}
-		}
-		b.nextExpireCheck = nextExpireCheck
-		b.resultCacheMu.Unlock()
-		tm.Reset(time.Second)
-	}
+			// The cache entry was replaced with a later deadline: keep it.
+			return false
+		})
+		// Compact when stale entries accumulate from repeated publishes with
+		// the same idempotency key — each Schedule may queue a new item.
+		b.resultExpireQueue.Compact()
+	})
 }
 
 // PublishJoin - see Broker interface description.
@@ -264,16 +235,15 @@ type historyHub struct {
 // expiration and removal schedules.
 type historyShard struct {
 	sync.RWMutex
-	streams         map[string]*memstream.Stream
-	nextExpireCheck int64
-	expireQueue     priority.Queue
-	expires         map[string]int64
-	historyMetaTTL  time.Duration
+	streams map[string]*memstream.Stream
+	// expireQueue clears the publications of a channel (HistoryTTL) while
+	// keeping its stream position; removeQueue drops the whole stream
+	// (HistoryMetaTTL). Both schedule in Unix seconds.
+	expireQueue    *expiry.Queue
+	removeQueue    *expiry.Queue
+	historyMetaTTL time.Duration
 	// initialMetaTTL is Config.HistoryMetaTTLInitial (0: off).
-	initialMetaTTL  time.Duration
-	nextRemoveCheck int64
-	removeQueue     priority.Queue
-	removes         map[string]int64
+	initialMetaTTL time.Duration
 }
 
 func newHistoryHub(historyMetaTTL time.Duration, closeCh chan struct{}) *historyHub {
@@ -281,11 +251,9 @@ func newHistoryHub(historyMetaTTL time.Duration, closeCh chan struct{}) *history
 	for i := range h.shards {
 		h.shards[i] = &historyShard{
 			streams:        make(map[string]*memstream.Stream),
-			expireQueue:    priority.MakeQueue(),
-			expires:        make(map[string]int64),
+			expireQueue:    expiry.New(),
+			removeQueue:    expiry.New(),
 			historyMetaTTL: historyMetaTTL,
-			removeQueue:    priority.MakeQueue(),
-			removes:        make(map[string]int64),
 		}
 	}
 	return h
@@ -308,18 +276,13 @@ func (h *historyHub) close() {
 }
 
 func (h *historyHub) runCleanups() {
-	go h.runEverySecond((*historyShard).removeStreams)
-	go h.runEverySecond((*historyShard).expireStreams)
+	go expiry.Every(time.Second, h.closeCh, h.runOnShards((*historyShard).removeStreams))
+	go expiry.Every(time.Second, h.closeCh, h.runOnShards((*historyShard).expireStreams))
 }
 
-// runEverySecond runs f on every shard once a second until the hub is closed.
-func (h *historyHub) runEverySecond(f func(*historyShard)) {
-	for {
-		select {
-		case <-time.After(time.Second):
-		case <-h.closeCh:
-			return
-		}
+// runOnShards adapts a shard cleanup to a single tick callback.
+func (h *historyHub) runOnShards(f func(*historyShard)) func() {
+	return func() {
 		for _, s := range h.shards {
 			f(s)
 		}
@@ -329,63 +292,29 @@ func (h *historyHub) runEverySecond(f func(*historyShard)) {
 func (h *historyShard) removeStreams() {
 	h.Lock()
 	defer h.Unlock()
-	if h.nextRemoveCheck == 0 || h.nextRemoveCheck > time.Now().Unix() {
+	if h.removeQueue.NextCheck() == 0 || h.removeQueue.NextCheck() > time.Now().Unix() {
 		return
 	}
-	var nextRemoveCheck int64
-	for h.removeQueue.Len() > 0 {
-		item := heap.Pop(&h.removeQueue).(*priority.Item)
-		expireAt := item.Priority
-		if expireAt > time.Now().Unix() {
-			heap.Push(&h.removeQueue, item)
-			nextRemoveCheck = expireAt
-			break
-		}
-		ch := item.Value
-		exp, ok := h.removes[ch]
-		if !ok {
-			continue
-		}
-		if exp <= expireAt {
-			delete(h.removes, ch)
-			delete(h.streams, ch)
-		} else {
-			heap.Push(&h.removeQueue, &priority.Item{Value: ch, Priority: exp})
-		}
-	}
-	h.nextRemoveCheck = nextRemoveCheck
+	h.removeQueue.Due(time.Now().Unix(), func(ch string) bool {
+		delete(h.streams, ch)
+		return true
+	})
+	h.removeQueue.Compact()
 }
 
 func (h *historyShard) expireStreams() {
 	h.Lock()
 	defer h.Unlock()
-	if h.nextExpireCheck == 0 || h.nextExpireCheck > time.Now().Unix() {
+	if h.expireQueue.NextCheck() == 0 || h.expireQueue.NextCheck() > time.Now().Unix() {
 		return
 	}
-	var nextExpireCheck int64
-	for h.expireQueue.Len() > 0 {
-		item := heap.Pop(&h.expireQueue).(*priority.Item)
-		expireAt := item.Priority
-		if expireAt > time.Now().Unix() {
-			heap.Push(&h.expireQueue, item)
-			nextExpireCheck = expireAt
-			break
+	h.expireQueue.Due(time.Now().Unix(), func(ch string) bool {
+		if stream, ok := h.streams[ch]; ok {
+			stream.Clear()
 		}
-		ch := item.Value
-		exp, ok := h.expires[ch]
-		if !ok {
-			continue
-		}
-		if exp <= expireAt {
-			delete(h.expires, ch)
-			if stream, ok := h.streams[ch]; ok {
-				stream.Clear()
-			}
-		} else {
-			heap.Push(&h.expireQueue, &priority.Item{Value: ch, Priority: exp})
-		}
-	}
-	h.nextExpireCheck = nextExpireCheck
+		return true
+	})
+	h.expireQueue.Compact()
 }
 
 func (h *historyHub) add(ch string, pub *Publication, opts PublishOptions) (StreamPosition, *Publication, bool, error) {
@@ -421,14 +350,10 @@ func (h *historyShard) add(ch string, pub *Publication, opts PublishOptions) (St
 	var offset uint64
 	var epoch string
 
-	expireAt := time.Now().Unix() + int64(opts.HistoryTTL.Seconds())
-	if _, ok := h.expires[ch]; !ok {
-		heap.Push(&h.expireQueue, &priority.Item{Value: ch, Priority: expireAt})
-	}
-	h.expires[ch] = expireAt
-	if h.nextExpireCheck == 0 || h.nextExpireCheck > expireAt {
-		h.nextExpireCheck = expireAt
-	}
+	// HistoryTTL: clear the channel's publications at the deadline while
+	// keeping its position. Re-scheduling with a shorter TTL queues the
+	// earlier deadline too, so the new retention period takes effect at once.
+	h.expireQueue.Schedule(ch, time.Now().Unix()+int64(opts.HistoryTTL.Seconds()))
 
 	historyMetaTTL := opts.HistoryMetaTTL
 	if historyMetaTTL == 0 {
@@ -436,14 +361,7 @@ func (h *historyShard) add(ch string, pub *Publication, opts PublishOptions) (St
 	}
 
 	if historyMetaTTL > 0 {
-		removeAt := time.Now().Unix() + int64(historyMetaTTL.Seconds())
-		if _, ok := h.removes[ch]; !ok {
-			heap.Push(&h.removeQueue, &priority.Item{Value: ch, Priority: removeAt})
-		}
-		h.removes[ch] = removeAt
-		if h.nextRemoveCheck == 0 || h.nextRemoveCheck > removeAt {
-			h.nextRemoveCheck = removeAt
-		}
+		h.removeQueue.Schedule(ch, time.Now().Unix()+int64(historyMetaTTL.Seconds()))
 	}
 
 	if opts.Version > 0 {
@@ -513,16 +431,9 @@ func (h *historyShard) getLocked(ch string, opts HistoryOptions) ([]*Publication
 		if s, ok := h.streams[ch]; !ok || s.Top() == 0 {
 			historyMetaTTL = emptyMetaTTL(historyMetaTTL, initial)
 		}
-		scheduleRemove(&h.removeQueue, h.removes, &h.nextRemoveCheck, ch, time.Now().Unix()+int64(historyMetaTTL.Seconds()))
+		h.removeQueue.Schedule(ch, time.Now().Unix()+int64(historyMetaTTL.Seconds()))
 	} else if historyMetaTTL > 0 {
-		removeAt := time.Now().Unix() + int64(historyMetaTTL.Seconds())
-		if _, ok := h.removes[ch]; !ok {
-			heap.Push(&h.removeQueue, &priority.Item{Value: ch, Priority: removeAt})
-		}
-		h.removes[ch] = removeAt
-		if h.nextRemoveCheck == 0 || h.nextRemoveCheck > removeAt {
-			h.nextRemoveCheck = removeAt
-		}
+		h.removeQueue.Schedule(ch, time.Now().Unix()+int64(historyMetaTTL.Seconds()))
 	}
 
 	stream, ok := h.streams[ch]
